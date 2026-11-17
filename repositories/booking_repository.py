@@ -593,3 +593,483 @@ def create_appointment_from_approval(
     finally:
         if connection is not None:
             connection.close()
+
+def _get_approved_workflow_request(
+    connection,
+    approval_request_id: str,
+    expected_action: str,
+) -> dict:
+    row = connection.execute(
+        """
+        SELECT *
+        FROM approval_requests
+        WHERE approval_request_id = ?
+        """,
+        (approval_request_id,),
+    ).fetchone()
+
+    if row is None:
+        raise ValueError("Approval request not found.")
+
+    approval = dict(row)
+
+    if approval["approval_status"] != "APPROVED":
+        raise ValueError("Approval request is not approved.")
+
+    if approval["requested_action"] != expected_action:
+        raise ValueError(
+            f"Expected an approved {expected_action} request."
+        )
+
+    # Prevent the same approved request from executing twice.
+    existing_execution = connection.execute(
+        """
+        SELECT audit_event_id
+        FROM audit_events
+        WHERE approval_request_id = ?
+          AND event_type IN (
+              'APPOINTMENT_RESCHEDULED',
+              'APPOINTMENT_CANCELLED'
+          )
+        LIMIT 1
+        """,
+        (approval_request_id,),
+    ).fetchone()
+
+    if existing_execution is not None:
+        raise ValueError(
+            "This approval request has already been executed."
+        )
+
+    try:
+        context = json.loads(approval["request_context_json"])
+    except (TypeError, json.JSONDecodeError) as error:
+        raise ValueError(
+            "Approval request context is invalid."
+        ) from error
+
+    if not isinstance(context, dict):
+        raise ValueError("Approval request context must be an object.")
+
+    approval["context"] = context
+    return approval
+
+
+def _get_current_appointment(
+    connection,
+    shipment_id: str,
+    appointment_id: str,
+) -> dict:
+    row = connection.execute(
+        """
+        SELECT
+            appointment_id,
+            shipment_id,
+            slot_id,
+            appointment_status,
+            booking_source,
+            is_current,
+            booked_at,
+            confirmed_at,
+            replaced_appointment_id
+        FROM appointments
+        WHERE appointment_id = ?
+          AND shipment_id = ?
+        """,
+        (appointment_id, shipment_id),
+    ).fetchone()
+
+    if row is None:
+        raise ValueError("Appointment not found for this shipment.")
+
+    appointment = dict(row)
+
+    if (
+        appointment["is_current"] != 1
+        or appointment["appointment_status"]
+        not in ACTIVE_APPOINTMENT_STATUSES
+    ):
+        raise ValueError("Appointment is not currently active.")
+
+    if appointment["appointment_status"] == "IN_PROGRESS":
+        raise ValueError(
+            "An appointment already in progress cannot be changed."
+        )
+
+    return appointment
+
+
+def _insert_workflow_audit(
+    connection,
+    shipment_id: str,
+    approval_request_id: str,
+    event_type: str,
+    performed_by: str,
+    previous_value: dict,
+    new_value: dict,
+    details: dict,
+    timestamp: str,
+) -> str:
+    audit_event_id = str(uuid.uuid4())
+
+    connection.execute(
+        """
+        INSERT INTO audit_events (
+            audit_event_id,
+            shipment_id,
+            approval_request_id,
+            event_type,
+            performed_by,
+            actor_role,
+            previous_value_json,
+            new_value_json,
+            event_details_json,
+            correlation_id,
+            event_timestamp
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            audit_event_id,
+            shipment_id,
+            approval_request_id,
+            event_type,
+            performed_by,
+            "OPERATIONS",
+            json.dumps(previous_value),
+            json.dumps(new_value),
+            json.dumps(details),
+            approval_request_id,
+            timestamp,
+        ),
+    )
+
+    return audit_event_id
+
+
+def reschedule_appointment_from_approval(
+    approval_request_id: str,
+    performed_by: str,
+) -> dict:
+    if not approval_request_id or not approval_request_id.strip():
+        raise ValueError("Approval request ID is required.")
+
+    if not performed_by or not performed_by.strip():
+        raise ValueError("Performed by is required.")
+
+    connection = None
+
+    try:
+        connection = get_connection()
+        connection.execute("BEGIN IMMEDIATE")
+
+        approval = _get_approved_workflow_request(
+            connection,
+            approval_request_id.strip(),
+            "RESCHEDULE_APPOINTMENT",
+        )
+
+        shipment_id = approval["shipment_id"]
+        context = approval["context"]
+
+        old_appointment_id = context.get("appointment_id")
+        reason = context.get("reason")
+
+        if not old_appointment_id:
+            raise ValueError(
+                "Original appointment ID is missing from approval context."
+            )
+
+        if not reason or not str(reason).strip():
+            raise ValueError("Rescheduling reason is required.")
+
+        new_slot_id = approval["proposed_slot_id"]
+
+        if not new_slot_id:
+            raise ValueError("Proposed replacement slot is required.")
+
+        old_appointment = _get_current_appointment(
+            connection,
+            shipment_id,
+            old_appointment_id,
+        )
+
+        # Revalidate the replacement slot inside the transaction.
+        booking_data = _validate_booking_eligibility(
+            connection,
+            approval,
+        )
+
+        # Do not allow the replacement to be the original slot.
+        if new_slot_id == old_appointment["slot_id"]:
+            raise ValueError(
+                "Replacement slot must differ from the current slot."
+            )
+
+        # Check whether another active booking occupies the new slot.
+        occupied = connection.execute(
+            """
+            SELECT appointment_id
+            FROM appointments
+            WHERE slot_id = ?
+              AND appointment_status IN (?, ?, ?)
+            LIMIT 1
+            """,
+            (
+                new_slot_id,
+                *ACTIVE_APPOINTMENT_STATUSES,
+            ),
+        ).fetchone()
+
+        if occupied is not None:
+            raise ValueError("Replacement slot is already occupied.")
+
+        timestamp = datetime.now().astimezone().isoformat()
+
+        new_appointment_id = (
+            f"APT-{uuid.uuid4().hex[:12].upper()}"
+        )
+
+        # Release the old active appointment within this transaction.
+        connection.execute(
+            """
+            UPDATE appointments
+            SET
+                appointment_status = 'CANCELLED',
+                is_current = 0,
+                cancelled_at = ?,
+                cancellation_reason = ?,
+                updated_at = ?
+            WHERE appointment_id = ?
+              AND shipment_id = ?
+              AND is_current = 1
+              AND appointment_status IN (?, ?)
+            """,
+            (
+                timestamp,
+                f"Rescheduled: {reason.strip()}",
+                timestamp,
+                old_appointment_id,
+                shipment_id,
+                "PENDING_CONFIRMATION",
+                "CONFIRMED",
+            ),
+        )
+
+        if connection.execute(
+            "SELECT changes()"
+        ).fetchone()[0] != 1:
+            raise ValueError(
+                "Original appointment changed before rescheduling."
+            )
+
+        # Create replacement and retain the old appointment reference.
+        connection.execute(
+            """
+            INSERT INTO appointments (
+                appointment_id,
+                shipment_id,
+                slot_id,
+                appointment_status,
+                booking_source,
+                is_current,
+                booked_at,
+                confirmed_at,
+                cancelled_at,
+                cancellation_reason,
+                replaced_appointment_id,
+                warehouse_confirmation_ref,
+                updated_at
+            )
+            VALUES (
+                ?, ?, ?, 'PENDING_CONFIRMATION',
+                'SCHEDULING_TOOL', 1, ?,
+                NULL, NULL, NULL, ?, NULL, ?
+            )
+            """,
+            (
+                new_appointment_id,
+                shipment_id,
+                new_slot_id,
+                timestamp,
+                old_appointment_id,
+                timestamp,
+            ),
+        )
+
+        previous_value = {
+            "appointment_id": old_appointment_id,
+            "slot_id": old_appointment["slot_id"],
+            "appointment_status": old_appointment["appointment_status"],
+        }
+
+        new_value = {
+            "appointment_id": new_appointment_id,
+            "slot_id": new_slot_id,
+            "appointment_status": "PENDING_CONFIRMATION",
+            "replaced_appointment_id": old_appointment_id,
+        }
+
+        audit_event_id = _insert_workflow_audit(
+            connection=connection,
+            shipment_id=shipment_id,
+            approval_request_id=approval_request_id.strip(),
+            event_type="APPOINTMENT_RESCHEDULED",
+            performed_by=performed_by.strip(),
+            previous_value=previous_value,
+            new_value=new_value,
+            details={
+                "reason": reason.strip(),
+                "dock_id": booking_data["dock_id"],
+            },
+            timestamp=timestamp,
+        )
+
+        connection.commit()
+
+        return {
+            "appointment_id": new_appointment_id,
+            "previous_appointment_id": old_appointment_id,
+            "shipment_id": shipment_id,
+            "slot_id": new_slot_id,
+            "appointment_status": "PENDING_CONFIRMATION",
+            "booking_created": True,
+            "audit_event_id": audit_event_id,
+        }
+
+    except Exception:
+        if connection is not None:
+            connection.rollback()
+
+        logger.exception(
+            "Appointment rescheduling failed for approval %s.",
+            approval_request_id,
+        )
+        raise
+
+    finally:
+        if connection is not None:
+            connection.close()
+
+
+def cancel_appointment_from_approval(
+    approval_request_id: str,
+    performed_by: str,
+) -> dict:
+    if not approval_request_id or not approval_request_id.strip():
+        raise ValueError("Approval request ID is required.")
+
+    if not performed_by or not performed_by.strip():
+        raise ValueError("Performed by is required.")
+
+    connection = None
+
+    try:
+        connection = get_connection()
+        connection.execute("BEGIN IMMEDIATE")
+
+        approval = _get_approved_workflow_request(
+            connection,
+            approval_request_id.strip(),
+            "CANCEL_APPOINTMENT",
+        )
+
+        shipment_id = approval["shipment_id"]
+        context = approval["context"]
+
+        appointment_id = context.get("appointment_id")
+        reason = context.get("reason")
+
+        if not appointment_id:
+            raise ValueError(
+                "Appointment ID is missing from approval context."
+            )
+
+        if not reason or not str(reason).strip():
+            raise ValueError("Cancellation reason is required.")
+
+        appointment = _get_current_appointment(
+            connection,
+            shipment_id,
+            appointment_id,
+        )
+
+        timestamp = datetime.now().astimezone().isoformat()
+
+        connection.execute(
+            """
+            UPDATE appointments
+            SET
+                appointment_status = 'CANCELLED',
+                is_current = 0,
+                cancelled_at = ?,
+                cancellation_reason = ?,
+                updated_at = ?
+            WHERE appointment_id = ?
+              AND shipment_id = ?
+              AND is_current = 1
+              AND appointment_status IN (?, ?)
+            """,
+            (
+                timestamp,
+                reason.strip(),
+                timestamp,
+                appointment_id,
+                shipment_id,
+                "PENDING_CONFIRMATION",
+                "CONFIRMED",
+            ),
+        )
+
+        if connection.execute(
+            "SELECT changes()"
+        ).fetchone()[0] != 1:
+            raise ValueError(
+                "Appointment changed before cancellation."
+            )
+
+        audit_event_id = _insert_workflow_audit(
+            connection=connection,
+            shipment_id=shipment_id,
+            approval_request_id=approval_request_id.strip(),
+            event_type="APPOINTMENT_CANCELLED",
+            performed_by=performed_by.strip(),
+            previous_value={
+                "appointment_id": appointment_id,
+                "slot_id": appointment["slot_id"],
+                "appointment_status": appointment["appointment_status"],
+            },
+            new_value={
+                "appointment_id": appointment_id,
+                "appointment_status": "CANCELLED",
+                "is_current": 0,
+            },
+            details={
+                "reason": reason.strip(),
+            },
+            timestamp=timestamp,
+        )
+
+        connection.commit()
+
+        return {
+            "appointment_id": appointment_id,
+            "shipment_id": shipment_id,
+            "appointment_status": "CANCELLED",
+            "booking_cancelled": True,
+            "audit_event_id": audit_event_id,
+        }
+
+    except Exception:
+        if connection is not None:
+            connection.rollback()
+
+        logger.exception(
+            "Appointment cancellation failed for approval %s.",
+            approval_request_id,
+        )
+        raise
+
+    finally:
+        if connection is not None:
+            connection.close()

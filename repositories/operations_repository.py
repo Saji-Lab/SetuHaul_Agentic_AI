@@ -178,6 +178,7 @@ def get_inbound_operational_state(shipment_id: str) -> dict | None:
 
     return _fetch_one(query, (shipment_id.strip(),))
 
+
 def get_inbound_shipments_by_facility(
     facility_id: str
 ) -> list[dict]:
@@ -190,11 +191,24 @@ def get_inbound_shipments_by_facility(
             inbound.*,
             vehicle.capacity_kg,
             vehicle.refrigeration_capable,
-            vehicle.active_flag
+            vehicle.active_flag,
+
+            checkin.actual_dock_id,
+            checkin.dock_in_ts,
+            checkin.unload_start_ts,
+            checkin.unload_end_ts,
+            checkin.gate_out_ts
+
         FROM v_inbound_operational_state AS inbound
+
         JOIN vehicles AS vehicle
             ON vehicle.vehicle_id = inbound.vehicle_id
+
+        LEFT JOIN facility_checkins AS checkin
+            ON checkin.shipment_id = inbound.shipment_id
+
         WHERE inbound.destination_facility_id = ?
+
           AND inbound.current_status IN (
               'PLANNED',
               'ASSIGNED',
@@ -203,7 +217,16 @@ def get_inbound_shipments_by_facility(
               'WAITING',
               'IN_DOCK'
           )
-          AND vehicle.active_flag = 1
+
+          AND (
+              vehicle.active_flag = 1
+              OR inbound.current_status = 'IN_DOCK'
+              OR inbound.queue_state IN (
+                  'CALLED_TO_DOCK',
+                  'IN_DOCK'
+              )
+          )
+
         ORDER BY inbound.effective_eta_ts ASC
     """
 
