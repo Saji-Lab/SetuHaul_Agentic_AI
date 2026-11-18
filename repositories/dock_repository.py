@@ -2,6 +2,7 @@
 import logging
 import sqlite3
 from datetime import datetime
+
 from database.connection import get_connection
 
 
@@ -24,6 +25,14 @@ BLOCKING_EVENT_TYPES = (
     "MANUAL_BLOCK",
 )
 
+ALL_RELEVANT_EVENT_TYPES = (
+    "MAINTENANCE",
+    "BREAKDOWN",
+    "MANUAL_BLOCK",
+    "CAPACITY_REDUCTION",
+    "REOPENED",
+)
+
 
 def _now() -> str:
     return datetime.now().astimezone().isoformat()
@@ -43,6 +52,115 @@ def _get_facility_rule(connection, facility_id, rule_type):
     ).fetchone()
 
     return row["rule_value"] if row else None
+
+
+def _get_effective_event_end(connection, event) -> datetime:
+    """
+    Determine the effective end of a dock event.
+
+    An event with an explicit end timestamp uses that timestamp.
+    An event without an end timestamp remains active until a later
+    REOPENED event for the same dock.
+    """
+    event_start = datetime.fromisoformat(event["event_start_ts"])
+
+    if event["event_end_ts"]:
+        return datetime.fromisoformat(event["event_end_ts"])
+
+    reopened = connection.execute(
+        """
+        SELECT event_start_ts
+        FROM dock_status_events
+        WHERE dock_id = ?
+          AND event_type = 'REOPENED'
+          AND event_start_ts > ?
+        ORDER BY event_start_ts
+        LIMIT 1
+        """,
+        (event["dock_id"], event["event_start_ts"]),
+    ).fetchone()
+
+    if reopened:
+        return datetime.fromisoformat(reopened["event_start_ts"])
+
+    return datetime.max.replace(tzinfo=event_start.tzinfo)
+
+
+def _get_active_dock_event(
+    connection,
+    dock_id: str,
+    current_time: str,
+):
+    """
+    Find an active blocking or capacity-reduction event.
+
+    Returns the first active event or None.
+    """
+    events = connection.execute(
+        """
+        SELECT
+            dock_event_id,
+            dock_id,
+            event_type,
+            event_start_ts,
+            event_end_ts,
+            reason
+        FROM dock_status_events
+        WHERE dock_id = ?
+          AND event_type IN (
+              'MAINTENANCE',
+              'BREAKDOWN',
+              'MANUAL_BLOCK',
+              'CAPACITY_REDUCTION',
+              'REOPENED'
+          )
+        ORDER BY event_start_ts
+        """,
+        (dock_id,),
+    ).fetchall()
+
+    now = datetime.fromisoformat(current_time)
+
+    for event in events:
+        if event["event_type"] == "REOPENED":
+            continue
+
+        event_start = datetime.fromisoformat(
+            event["event_start_ts"]
+        )
+        event_end = _get_effective_event_end(
+            connection,
+            event,
+        )
+
+        if event_start <= now < event_end:
+            return event
+
+    return None
+
+
+def _validate_dock_event(event):
+    """
+    Reject blocking events and require manual review
+    for capacity-reduction events.
+    """
+    if event is None:
+        return
+
+    event_type = event["event_type"]
+
+    if event_type in BLOCKING_EVENT_TYPES:
+        raise ValueError(
+            f"Dock is unavailable due to {event_type}. "
+            f"Reason: {event['reason']}"
+        )
+
+    if event_type == "CAPACITY_REDUCTION":
+        raise ValueError(
+            "Dock has an active capacity reduction. "
+            "Manual operational review is required before "
+            "assignment or dock-in."
+        )
 
 
 def assign_dock_to_shipment(
@@ -90,19 +208,27 @@ def assign_dock_to_shipment(
         ).fetchone()
 
         if checkin is None:
-            raise ValueError("Gate check-in is required before dock assignment.")
+            raise ValueError(
+                "Gate check-in is required before dock assignment."
+            )
 
         if checkin["queue_state"] not in WAITING_STATES:
-            raise ValueError("Shipment is not waiting for dock assignment.")
+            raise ValueError(
+                "Shipment is not waiting for dock assignment."
+            )
 
         if checkin["actual_dock_id"] is not None:
-            raise ValueError("Shipment already has a dock assigned.")
+            raise ValueError(
+                "Shipment already has a dock assigned."
+            )
 
         if checkin["vehicle_active"] != 1:
             raise ValueError("Assigned vehicle is inactive.")
 
         if checkin["load_weight_kg"] > checkin["capacity_kg"]:
-            raise ValueError("Shipment exceeds vehicle carrying capacity.")
+            raise ValueError(
+                "Shipment exceeds vehicle carrying capacity."
+            )
 
         dock = connection.execute(
             """
@@ -123,25 +249,38 @@ def assign_dock_to_shipment(
             raise ValueError("Dock does not exist.")
 
         if dock["facility_id"] != checkin["facility_id"]:
-            raise ValueError("Dock belongs to a different facility.")
+            raise ValueError(
+                "Dock belongs to a different facility."
+            )
 
         if dock["dock_status"] != "ACTIVE":
             raise ValueError("Dock is not active.")
 
-        if checkin["load_weight_kg"] > dock["max_vehicle_weight_kg"]:
-            raise ValueError("Shipment exceeds dock weight capacity.")
+        if (
+            checkin["load_weight_kg"]
+            > dock["max_vehicle_weight_kg"]
+        ):
+            raise ValueError(
+                "Shipment exceeds dock weight capacity."
+            )
 
         required_type = checkin["required_dock_type"]
 
         if required_type != "ANY" and dock["dock_type"] != required_type:
-            raise ValueError("Dock type is incompatible with shipment.")
+            raise ValueError(
+                "Dock type is incompatible with shipment."
+            )
 
         if checkin["temperature_control_required"]:
             if dock["supports_refrigerated"] != 1:
-                raise ValueError("Shipment requires a refrigerated dock.")
+                raise ValueError(
+                    "Shipment requires a refrigerated dock."
+                )
 
             if checkin["refrigeration_capable"] != 1:
-                raise ValueError("Assigned vehicle is not refrigeration capable.")
+                raise ValueError(
+                    "Assigned vehicle is not refrigeration capable."
+                )
 
             reefer_rule = _get_facility_rule(
                 connection,
@@ -152,8 +291,8 @@ def assign_dock_to_shipment(
             if reefer_rule and reefer_rule.upper() == "TRUE":
                 if dock["dock_type"] != "REEFER":
                     raise ValueError(
-                        "Facility requires temperature-controlled loads "
-                        "to use a REEFER dock."
+                        "Facility requires temperature-controlled "
+                        "loads to use a REEFER dock."
                     )
 
         heavy_rule = _get_facility_rule(
@@ -188,38 +327,21 @@ def assign_dock_to_shipment(
         ).fetchone()
 
         if occupied is not None:
-            raise ValueError("Dock is already reserved or occupied.")
+            raise ValueError(
+                "Dock is already reserved or occupied."
+            )
 
         current_time = _now()
 
-        blocking_event = connection.execute(
-            """
-            SELECT dock_event_id, event_type, reason
-            FROM dock_status_events
-            WHERE dock_id = ?
-              AND event_type IN (?, ?, ?)
-              AND event_start_ts <= ?
-              AND (
-                  event_end_ts IS NULL
-                  OR event_end_ts > ?
-              )
-            LIMIT 1
-            """,
-            (
-                dock_id,
-                *BLOCKING_EVENT_TYPES,
-                current_time,
-                current_time,
-            ),
-        ).fetchone()
+        active_event = _get_active_dock_event(
+            connection,
+            dock_id,
+            current_time,
+        )
 
-        if blocking_event is not None:
-            raise ValueError(
-                f"Dock is unavailable due to "
-                f"{blocking_event['event_type']}."
-            )
+        _validate_dock_event(active_event)
 
-        connection.execute(
+        cursor = connection.execute(
             """
             UPDATE facility_checkins
             SET actual_dock_id = ?,
@@ -236,8 +358,10 @@ def assign_dock_to_shipment(
             ),
         )
 
-        if connection.execute("SELECT changes()").fetchone()[0] != 1:
-            raise ValueError("Dock assignment could not be completed.")
+        if cursor.rowcount != 1:
+            raise ValueError(
+                "Dock assignment could not be completed."
+            )
 
         connection.commit()
 
@@ -304,17 +428,54 @@ def record_dock_in(shipment_id: str) -> dict:
         ).fetchone()
 
         if checkin is None:
-            raise ValueError("Gate check-in record does not exist.")
+            raise ValueError(
+                "Gate check-in record does not exist."
+            )
 
         if checkin["queue_state"] != "CALLED_TO_DOCK":
-            raise ValueError("Shipment must be called to a dock first.")
+            raise ValueError(
+                "Shipment must be called to a dock first."
+            )
 
-        if not checkin["actual_dock_id"]:
-            raise ValueError("No dock is assigned to this shipment.")
+        dock_id = checkin["actual_dock_id"]
+
+        if not dock_id:
+            raise ValueError(
+                "No dock is assigned to this shipment."
+            )
+
+        dock = connection.execute(
+            """
+            SELECT dock_id, dock_status
+            FROM docks
+            WHERE dock_id = ?
+            """,
+            (dock_id,),
+        ).fetchone()
+
+        if dock is None:
+            raise ValueError(
+                "Assigned dock no longer exists. "
+                "Operational review is required."
+            )
+
+        if dock["dock_status"] != "ACTIVE":
+            raise ValueError(
+                "Assigned dock is no longer active. "
+                "Operational review is required before dock-in."
+            )
 
         timestamp = _now()
 
-        connection.execute(
+        active_event = _get_active_dock_event(
+            connection,
+            dock_id,
+            timestamp,
+        )
+
+        _validate_dock_event(active_event)
+
+        checkin_cursor = connection.execute(
             """
             UPDATE facility_checkins
             SET dock_in_ts = ?,
@@ -322,11 +483,17 @@ def record_dock_in(shipment_id: str) -> dict:
                 updated_at = ?
             WHERE shipment_id = ?
               AND queue_state = 'CALLED_TO_DOCK'
+              AND actual_dock_id = ?
             """,
-            (timestamp, timestamp, shipment_id),
+            (timestamp, timestamp, shipment_id, dock_id),
         )
 
-        connection.execute(
+        if checkin_cursor.rowcount != 1:
+            raise ValueError(
+                "Dock-in could not be recorded."
+            )
+
+        shipment_cursor = connection.execute(
             """
             UPDATE shipments
             SET current_status = 'IN_DOCK',
@@ -336,14 +503,16 @@ def record_dock_in(shipment_id: str) -> dict:
             (timestamp, shipment_id),
         )
 
-        if connection.execute("SELECT changes()").fetchone()[0] != 1:
-            raise ValueError("Dock-in could not be recorded.")
+        if shipment_cursor.rowcount != 1:
+            raise ValueError(
+                "Shipment status could not be updated to IN_DOCK."
+            )
 
         connection.commit()
 
         return {
             "shipment_id": shipment_id,
-            "dock_id": checkin["actual_dock_id"],
+            "dock_id": dock_id,
             "queue_state": "IN_DOCK",
             "dock_in_ts": timestamp,
         }
@@ -356,7 +525,10 @@ def record_dock_in(shipment_id: str) -> dict:
     except Exception:
         if connection is not None:
             connection.rollback()
-        logger.exception("Unable to record dock-in for %s.", shipment_id)
+        logger.exception(
+            "Unable to record dock-in for %s.",
+            shipment_id,
+        )
         raise
 
     finally:
@@ -386,20 +558,28 @@ def start_unloading(shipment_id: str) -> dict:
         ).fetchone()
 
         if checkin is None:
-            raise ValueError("Gate check-in record does not exist.")
+            raise ValueError(
+                "Gate check-in record does not exist."
+            )
 
         if checkin["queue_state"] != "IN_DOCK":
-            raise ValueError("Shipment must be inside a dock.")
+            raise ValueError(
+                "Shipment must be inside a dock."
+            )
 
         if not checkin["dock_in_ts"]:
-            raise ValueError("Dock-in must be recorded before unloading.")
+            raise ValueError(
+                "Dock-in must be recorded before unloading."
+            )
 
         if checkin["unload_start_ts"] is not None:
-            raise ValueError("Unloading has already started.")
+            raise ValueError(
+                "Unloading has already started."
+            )
 
         timestamp = _now()
 
-        connection.execute(
+        cursor = connection.execute(
             """
             UPDATE facility_checkins
             SET unload_start_ts = ?,
@@ -411,8 +591,10 @@ def start_unloading(shipment_id: str) -> dict:
             (timestamp, timestamp, shipment_id),
         )
 
-        if connection.execute("SELECT changes()").fetchone()[0] != 1:
-            raise ValueError("Unloading start could not be recorded.")
+        if cursor.rowcount != 1:
+            raise ValueError(
+                "Unloading start could not be recorded."
+            )
 
         connection.commit()
 
@@ -430,7 +612,10 @@ def start_unloading(shipment_id: str) -> dict:
     except Exception:
         if connection is not None:
             connection.rollback()
-        logger.exception("Unable to start unloading for %s.", shipment_id)
+        logger.exception(
+            "Unable to start unloading for %s.",
+            shipment_id,
+        )
         raise
 
     finally:
@@ -460,20 +645,28 @@ def complete_unloading(shipment_id: str) -> dict:
         ).fetchone()
 
         if checkin is None:
-            raise ValueError("Gate check-in record does not exist.")
+            raise ValueError(
+                "Gate check-in record does not exist."
+            )
 
         if checkin["queue_state"] != "IN_DOCK":
-            raise ValueError("Shipment is not inside a dock.")
+            raise ValueError(
+                "Shipment is not inside a dock."
+            )
 
         if not checkin["unload_start_ts"]:
-            raise ValueError("Unloading has not started.")
+            raise ValueError(
+                "Unloading has not started."
+            )
 
         if checkin["unload_end_ts"] is not None:
-            raise ValueError("Unloading has already been completed.")
+            raise ValueError(
+                "Unloading has already been completed."
+            )
 
         timestamp = _now()
 
-        connection.execute(
+        cursor = connection.execute(
             """
             UPDATE facility_checkins
             SET unload_end_ts = ?,
@@ -486,8 +679,10 @@ def complete_unloading(shipment_id: str) -> dict:
             (timestamp, timestamp, shipment_id),
         )
 
-        if connection.execute("SELECT changes()").fetchone()[0] != 1:
-            raise ValueError("Unloading completion could not be recorded.")
+        if cursor.rowcount != 1:
+            raise ValueError(
+                "Unloading completion could not be recorded."
+            )
 
         connection.commit()
 
@@ -506,7 +701,10 @@ def complete_unloading(shipment_id: str) -> dict:
     except Exception:
         if connection is not None:
             connection.rollback()
-        logger.exception("Unable to complete unloading for %s.", shipment_id)
+        logger.exception(
+            "Unable to complete unloading for %s.",
+            shipment_id,
+        )
         raise
 
     finally:
@@ -536,17 +734,23 @@ def record_gate_out(shipment_id: str) -> dict:
         ).fetchone()
 
         if checkin is None:
-            raise ValueError("Gate check-in record does not exist.")
+            raise ValueError(
+                "Gate check-in record does not exist."
+            )
 
         if checkin["queue_state"] != "IN_DOCK":
-            raise ValueError("Shipment is not inside a dock.")
+            raise ValueError(
+                "Shipment is not inside a dock."
+            )
 
         if not checkin["unload_end_ts"]:
-            raise ValueError("Unloading must be completed before gate-out.")
+            raise ValueError(
+                "Unloading must be completed before gate-out."
+            )
 
         timestamp = _now()
 
-        connection.execute(
+        checkin_cursor = connection.execute(
             """
             UPDATE facility_checkins
             SET gate_out_ts = ?,
@@ -559,10 +763,12 @@ def record_gate_out(shipment_id: str) -> dict:
             (timestamp, timestamp, shipment_id),
         )
 
-        if connection.execute("SELECT changes()").fetchone()[0] != 1:
-            raise ValueError("Gate-out could not be recorded.")
+        if checkin_cursor.rowcount != 1:
+            raise ValueError(
+                "Gate-out could not be recorded."
+            )
 
-        connection.execute(
+        shipment_cursor = connection.execute(
             """
             UPDATE shipments
             SET current_status = 'COMPLETED',
@@ -571,6 +777,11 @@ def record_gate_out(shipment_id: str) -> dict:
             """,
             (timestamp, shipment_id),
         )
+
+        if shipment_cursor.rowcount != 1:
+            raise ValueError(
+                "Shipment status could not be updated to COMPLETED."
+            )
 
         connection.commit()
 
@@ -597,9 +808,13 @@ def record_gate_out(shipment_id: str) -> dict:
     except Exception:
         if connection is not None:
             connection.rollback()
-        logger.exception("Unable to record gate-out for %s.", shipment_id)
+        logger.exception(
+            "Unable to record gate-out for %s.",
+            shipment_id,
+        )
         raise
 
     finally:
         if connection is not None:
             connection.close()
+
