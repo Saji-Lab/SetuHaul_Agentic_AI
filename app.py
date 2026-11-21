@@ -22,7 +22,10 @@ from services.exception_service import (
     fetch_exception_details,
     fetch_shipment_exceptions,
 )
-from services.eta_service import fetch_eta_history
+from services.eta_service import (
+    submit_eta_update,
+    fetch_eta_history,
+)
 from services.operations_service import (
     fetch_latest_eta,
     fetch_current_appointment,
@@ -50,7 +53,7 @@ from services.booking_service import (
 from services.appointment_workflow_service import (
     process_appointment_request,
 )
-
+from schemas.eta import ETAUpdateRequest
 
 # ---------------------------------------------------------
 # Application setup
@@ -197,7 +200,33 @@ def get_shipment_eta_history(shipment_id: str):
     result = fetch_eta_history(shipment_id)
     return require_service_success(result, "ETA history retrieval")
 
+@app.post(
+    "/shipments/{shipment_id}/eta",
+    tags=["Shipments"],
+    status_code=201,
+)
+def create_shipment_eta_update(
+    shipment_id: str,
+    request: ETAUpdateRequest,
+):
+    result = submit_eta_update(
+        shipment_id=shipment_id,
+        **request.model_dump(mode="json"),
+    )
 
+    if result.get("success"):
+        return result
+
+    message = result.get("message", "Unable to record ETA update.")
+    message_lower = message.lower()
+
+    if "does not exist" in message_lower or "not found" in message_lower:
+        raise HTTPException(status_code=404, detail=message)
+
+    if "unable to record" in message_lower:
+        raise HTTPException(status_code=500, detail=message)
+
+    raise HTTPException(status_code=400, detail=message)
 # ---------------------------------------------------------
 # Driver exceptions
 # ---------------------------------------------------------

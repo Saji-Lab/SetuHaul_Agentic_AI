@@ -1,4 +1,4 @@
-
+from scheduling.fleet_scheduler import recommend_fleet_slots
 from datetime import datetime
 
 import pytest
@@ -319,3 +319,25 @@ def test_capacity_reduction_is_flagged_for_manual_review():
     assert len(recommendations) == 1
     assert recommendations[0]["manual_capacity_review_required"] is True
     assert recommendations[0]["requires_operations_approval"] is True
+
+
+def test_fleet_scheduler_excludes_slots_before_planning_time(fleet_test_data):
+
+    planning_time = datetime.fromisoformat(
+        "2026-11-21T18:00:00+05:30"
+    )
+
+    result = recommend_fleet_slots(
+        facility_id=FACILITY_ID,
+        planning_time=planning_time,
+        **fleet_test_data,
+    )
+
+    assert result["success"] is True
+
+    for recommendation in result["recommendations"]:
+        slot_start = datetime.fromisoformat(
+            recommendation["slot_recommendation"]["slot_start_ts"]
+        )
+
+        assert slot_start >= planning_time

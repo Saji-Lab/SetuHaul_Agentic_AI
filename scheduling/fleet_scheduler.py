@@ -612,7 +612,13 @@ def recommend_fleet_slots(
 
     )
 
-    working_slots = [dict(slot) for slot in slots]
+     # Exclude historical and already-started slots from new recommendations.
+     # Keep the original database records unchanged for historical reporting.
+    working_slots = [
+      dict(slot)
+      for slot in slots
+      if _parse_eta(slot["slot_start_ts"]) >= planning_start
+]
 
     recommendations: list[dict[str, Any]] = []
 
