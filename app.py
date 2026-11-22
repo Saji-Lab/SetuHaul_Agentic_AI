@@ -1,7 +1,6 @@
-
 import logging
 
-from fastapi import FastAPI, HTTPException, Response
+from fastapi import Depends, FastAPI, HTTPException, Response
 
 from observability.logging_config import configure_logging
 
@@ -14,6 +13,7 @@ from schemas.api_requests import (
     BookingExecutionRequest,
 )
 from schemas.exception import ExceptionRequest
+from schemas.eta import ETAUpdateRequest
 
 from scheduling.fleet_scheduler import recommend_fleet_slots
 
@@ -53,7 +53,13 @@ from services.booking_service import (
 from services.appointment_workflow_service import (
     process_appointment_request,
 )
-from schemas.eta import ETAUpdateRequest
+
+# First-stage authentication and authorization dependencies.
+from security.dependencies import (
+    require_shipment_access,
+    require_exception_access,
+    require_facility_access,
+)
 
 # ---------------------------------------------------------
 # Application setup
@@ -81,12 +87,18 @@ def require_service_success(result: dict, operation: str):
     if result.get("success"):
         return result
 
-    message = result.get("message", f"{operation} failed.")
+    message = result.get(
+        "message",
+        f"{operation} failed.",
+    )
 
-    if "not found" in message.lower():
+    message_lower = message.lower()
+
+    if "not found" in message_lower:
         status_code = 404
+
     elif any(
-        phrase in message.lower()
+        phrase in message_lower
         for phrase in (
             "required",
             "invalid",
@@ -96,18 +108,23 @@ def require_service_success(result: dict, operation: str):
         )
     ):
         status_code = 400
+
     else:
         status_code = 500
 
     raise HTTPException(
         status_code=status_code,
-        detail=message,
+        detail=f"{operation}: {message}",
     )
 
 
+# ---------------------------------------------------------
+# Facility lookup
+# ---------------------------------------------------------
+
 def get_facility_record(facility_id: str) -> dict:
     """
-    Retrieve a facility record from existing master data.
+    Retrieve a facility by its unique facility ID.
     """
 
     result = require_service_success(
@@ -115,11 +132,12 @@ def get_facility_record(facility_id: str) -> dict:
         "Facility retrieval",
     )
 
-    facilities = result["data"] or []
+    facilities = result.get("data") or []
 
     facility = next(
         (
-            item for item in facilities
+            item
+            for item in facilities
             if item.get("facility_id") == facility_id
         ),
         None,
@@ -136,6 +154,7 @@ def get_facility_record(facility_id: str) -> dict:
 
 # ---------------------------------------------------------
 # Health
+# Public endpoint
 # ---------------------------------------------------------
 
 @app.get("/health", tags=["Health"])
@@ -150,8 +169,16 @@ def health_check():
 # Shipments
 # ---------------------------------------------------------
 
-@app.get("/shipments/{shipment_id}", tags=["Shipments"])
-def get_shipment(shipment_id: str):
+@app.get(
+    "/shipments/{shipment_id}",
+    tags=["Shipments"],
+)
+def get_shipment(
+    shipment_id: str,
+    _current_user: dict = Depends(
+        require_shipment_access("view")
+    ),
+):
     try:
         shipment = get_shipment_by_id(shipment_id)
 
@@ -177,6 +204,7 @@ def get_shipment(shipment_id: str):
             "API error retrieving shipment %s",
             shipment_id,
         )
+
         raise HTTPException(
             status_code=500,
             detail="Unable to retrieve shipment.",
@@ -187,18 +215,37 @@ def get_shipment(shipment_id: str):
     "/shipments/{shipment_id}/exceptions",
     tags=["Shipments"],
 )
-def get_shipment_exceptions(shipment_id: str):
+def get_shipment_exceptions(
+    shipment_id: str,
+    _current_user: dict = Depends(
+        require_shipment_access("view")
+    ),
+):
     result = fetch_shipment_exceptions(shipment_id)
-    return require_service_success(result, "Shipment exceptions retrieval")
+
+    return require_service_success(
+        result,
+        "Shipment exceptions retrieval",
+    )
 
 
 @app.get(
     "/shipments/{shipment_id}/eta-history",
     tags=["Shipments"],
 )
-def get_shipment_eta_history(shipment_id: str):
+def get_shipment_eta_history(
+    shipment_id: str,
+    _current_user: dict = Depends(
+        require_shipment_access("view")
+    ),
+):
     result = fetch_eta_history(shipment_id)
-    return require_service_success(result, "ETA history retrieval")
+
+    return require_service_success(
+        result,
+        "ETA history retrieval",
+    )
+
 
 @app.post(
     "/shipments/{shipment_id}/eta",
@@ -208,30 +255,103 @@ def get_shipment_eta_history(shipment_id: str):
 def create_shipment_eta_update(
     shipment_id: str,
     request: ETAUpdateRequest,
+    current_user: dict = Depends(
+        require_shipment_access("driver_action")
+    ),
 ):
+    """
+    Record an ETA update.
+
+    Driver:
+        Can submit a driver-declared ETA for their own shipment.
+
+    Coordinator:
+        Can submit operational or warehouse ETA updates
+        for a shipment in a facility they can manage.
+
+    Admin:
+        Can submit authorised operational ETA updates.
+    """
+
+    update_data = request.model_dump(mode="json")
+
+    if current_user["app_role"] == "DRIVER":
+
+        if request.source_type != "DRIVER_DECLARED":
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    "Drivers can only submit driver-declared ETAs."
+                ),
+            )
+
+        # Identity comes from the authenticated SetuHaul user.
+        update_data["reported_by_driver_id"] = (
+            current_user["driver_id"]
+        )
+
+    else:
+
+        if request.source_type == "DRIVER_DECLARED":
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    "Only the assigned driver can submit "
+                    "a driver-declared ETA."
+                ),
+            )
+
+        # Operations users cannot impersonate drivers.
+        update_data["reported_by_driver_id"] = None
+
     result = submit_eta_update(
         shipment_id=shipment_id,
-        **request.model_dump(mode="json"),
+        **update_data,
     )
 
     if result.get("success"):
         return result
 
-    message = result.get("message", "Unable to record ETA update.")
+    message = result.get(
+        "message",
+        "Unable to record ETA update.",
+    )
+
     message_lower = message.lower()
 
-    if "does not exist" in message_lower or "not found" in message_lower:
-        raise HTTPException(status_code=404, detail=message)
+    if (
+        "does not exist" in message_lower
+        or "not found" in message_lower
+    ):
+        raise HTTPException(
+            status_code=404,
+            detail=message,
+        )
 
     if "unable to record" in message_lower:
-        raise HTTPException(status_code=500, detail=message)
+        raise HTTPException(
+            status_code=500,
+            detail=message,
+        )
 
-    raise HTTPException(status_code=400, detail=message)
+    raise HTTPException(
+        status_code=400,
+        detail=message,
+    )
+
+
 # ---------------------------------------------------------
 # Driver exceptions
+#
+# NOTE:
+# POST /exceptions is not yet protected in this stage.
+# It will be secured in the next integration stage.
 # ---------------------------------------------------------
 
-@app.post("/exceptions", tags=["Exceptions"])
+@app.post(
+    "/exceptions",
+    tags=["Exceptions"],
+)
 def create_exception(
     request: ExceptionRequest,
     response: Response,
@@ -256,7 +376,9 @@ def create_exception(
         return result
 
     except Exception as exc:
-        logger.exception("API error recording driver exception")
+        logger.exception(
+            "API error recording driver exception"
+        )
 
         raise HTTPException(
             status_code=500,
@@ -268,9 +390,18 @@ def create_exception(
     "/exceptions/{exception_id}",
     tags=["Exceptions"],
 )
-def get_exception(exception_id: str):
+def get_exception(
+    exception_id: str,
+    _current_user: dict = Depends(
+        require_exception_access()
+    ),
+):
     result = fetch_exception_details(exception_id)
-    return require_service_success(result, "Exception retrieval")
+
+    return require_service_success(
+        result,
+        "Exception retrieval",
+    )
 
 
 # ---------------------------------------------------------
@@ -281,9 +412,20 @@ def get_exception(exception_id: str):
     "/operations/facilities/{facility_id}",
     tags=["Operations"],
 )
-def get_facility_operations(facility_id: str):
+def get_facility_operations(
+    facility_id: str,
+    _current_user: dict = Depends(
+        require_facility_access("view")
+    ),
+):
     """
     Retrieve the operational view of a facility.
+
+    Coordinator:
+        Requires facility view permission.
+
+    Admin:
+        Can view all facilities.
     """
 
     facility = get_facility_record(facility_id)
@@ -321,7 +463,12 @@ def get_facility_operations(facility_id: str):
     "/operations/shipments/{shipment_id}",
     tags=["Operations"],
 )
-def get_shipment_operational_state(shipment_id: str):
+def get_shipment_operational_state(
+    shipment_id: str,
+    _current_user: dict = Depends(
+        require_shipment_access("view")
+    ),
+):
     """
     Retrieve the latest operational state for one shipment.
     """
@@ -348,6 +495,10 @@ def get_shipment_operational_state(shipment_id: str):
 
 # ---------------------------------------------------------
 # Fleet scheduling recommendations
+#
+# NOTE:
+# POST /scheduling/recommendations is not yet protected.
+# It will be secured in the next integration stage.
 # ---------------------------------------------------------
 
 @app.post(
@@ -394,7 +545,8 @@ def create_scheduling_recommendations(
         slots=slots["data"],
         facility=facility,
         facility_rules=[
-            rule for rule in (rules["data"] or [])
+            rule
+            for rule in (rules["data"] or [])
             if rule.get("facility_id") == facility_id
         ],
         dock_events=dock_events["data"],
@@ -407,6 +559,10 @@ def create_scheduling_recommendations(
 
 # ---------------------------------------------------------
 # Appointment workflow
+#
+# NOTE:
+# POST /appointments/requests is not yet protected.
+# It will be secured in the next integration stage.
 # ---------------------------------------------------------
 
 @app.post(
@@ -438,12 +594,23 @@ def create_appointment_request(
 
 # ---------------------------------------------------------
 # Approvals
+#
+# NOTE:
+# These routes are not yet protected in this stage.
+# They will be secured in the next integration stage.
 # ---------------------------------------------------------
 
-@app.get("/approvals", tags=["Approvals"])
+@app.get(
+    "/approvals",
+    tags=["Approvals"],
+)
 def get_pending_approvals():
     result = fetch_pending_approvals()
-    return require_service_success(result, "Pending approvals retrieval")
+
+    return require_service_success(
+        result,
+        "Pending approvals retrieval",
+    )
 
 
 @app.get(
@@ -452,7 +619,11 @@ def get_pending_approvals():
 )
 def get_approval(approval_request_id: str):
     result = fetch_approval_details(approval_request_id)
-    return require_service_success(result, "Approval retrieval")
+
+    return require_service_success(
+        result,
+        "Approval retrieval",
+    )
 
 
 @app.post(
@@ -471,7 +642,10 @@ def review_approval(
         actor_role=request.actor_role,
     )
 
-    return require_service_success(result, "Approval review")
+    return require_service_success(
+        result,
+        "Approval review",
+    )
 
 
 @app.post(
@@ -525,4 +699,7 @@ def execute_approved_action(
             detail=f"Unsupported approval action: {action}",
         )
 
-    return require_service_success(result, "Approved action execution")
+    return require_service_success(
+        result,
+        "Approved action execution",
+    )

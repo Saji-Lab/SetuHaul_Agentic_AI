@@ -1,4 +1,4 @@
-
+import hashlib
 import logging
 import sqlite3
 from datetime import datetime
@@ -12,21 +12,49 @@ BASE_DIR = Path(__file__).resolve().parent
 MIGRATIONS_DIR = BASE_DIR / "migrations"
 BACKUP_DIR = BASE_DIR / "backups"
 
-MIGRATION_FILE = (
-    MIGRATIONS_DIR / "001_application_workflow.sql"
-)
 
-NEW_TABLES = {
-    "approval_requests",
-    "audit_events",
-}
+def discover_migrations(migrations_dir: Path) -> list[Path]:
+    """Return numbered SQL migrations in version order."""
+
+    migration_files = sorted(migrations_dir.glob("*.sql"))
+
+    for path in migration_files:
+        version = path.stem.split("_", 1)[0]
+
+        if not version.isdigit():
+            raise ValueError(
+                f"Invalid migration filename: {path.name}. "
+                "Expected format: 001_description.sql"
+            )
+
+    versions = [
+        path.stem.split("_", 1)[0]
+        for path in migration_files
+    ]
+
+    if len(versions) != len(set(versions)):
+        raise ValueError("Duplicate migration versions detected.")
+
+    if not migration_files:
+        raise FileNotFoundError(
+            f"No SQL migration files found in {migrations_dir}"
+        )
+
+    return migration_files
 
 
-def create_database_backup(connection: sqlite3.Connection) -> Path:
-    BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+def create_database_backup(
+    connection: sqlite3.Connection,
+    backup_dir: Path,
+) -> Path:
+    """Create a consistent SQLite backup before applying migrations."""
+
+    backup_dir.mkdir(parents=True, exist_ok=True)
 
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    backup_path = BACKUP_DIR / f"setuhaul_backup_{timestamp}.db"
+    backup_path = backup_dir / (
+        f"setuhaul_backup_{timestamp}.db"
+    )
 
     backup_connection = sqlite3.connect(backup_path)
 
@@ -38,123 +66,210 @@ def create_database_backup(connection: sqlite3.Connection) -> Path:
     return backup_path
 
 
-def run_migration() -> None:
-    if not DB_PATH.is_file():
+def ensure_migration_history(
+    connection: sqlite3.Connection,
+) -> None:
+    """Create the migration history table if it does not exist."""
+
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS schema_migrations (
+            migration_version TEXT PRIMARY KEY,
+            migration_name TEXT NOT NULL UNIQUE,
+            checksum_sha256 TEXT NOT NULL,
+            applied_at TEXT NOT NULL
+        )
+        """
+    )
+
+    connection.commit()
+
+
+def run_migration(
+    db_path: Path = DB_PATH,
+    migrations_dir: Path = MIGRATIONS_DIR,
+    backup_dir: Path = BACKUP_DIR,
+) -> None:
+    """Apply pending SQL migrations in numerical order."""
+
+    db_path = Path(db_path)
+    migrations_dir = Path(migrations_dir)
+    backup_dir = Path(backup_dir)
+
+    if not db_path.is_file():
         raise FileNotFoundError(
-            f"Database file not found: {DB_PATH}"
+            f"Database file not found: {db_path}"
         )
 
-    if not MIGRATION_FILE.is_file():
-        raise FileNotFoundError(
-            f"Migration file not found: {MIGRATION_FILE}"
-        )
+    migration_files = discover_migrations(migrations_dir)
 
     connection = None
+    backup_path = None
 
     try:
         connection = sqlite3.connect(
-            DB_PATH,
-            timeout=10
+            db_path,
+            timeout=10,
         )
+
         connection.execute("PRAGMA foreign_keys = ON")
 
-        # Capture existing tables before migration.
-        original_tables = {
-            row[0]
-            for row in connection.execute("""
-                SELECT name
-                FROM sqlite_master
-                WHERE type = 'table'
-                  AND name NOT LIKE 'sqlite_%'
-            """).fetchall()
+        # Read previously applied migration records.
+        history_table_exists = connection.execute(
+            """
+            SELECT 1
+            FROM sqlite_master
+            WHERE type = 'table'
+              AND name = 'schema_migrations'
+            """
+        ).fetchone()
+
+        if history_table_exists:
+            applied_rows = connection.execute(
+                """
+                SELECT
+                    migration_version,
+                    migration_name,
+                    checksum_sha256
+                FROM schema_migrations
+                """
+            ).fetchall()
+        else:
+            applied_rows = []
+
+        applied = {
+            row[0]: {
+                "name": row[1],
+                "checksum": row[2],
+            }
+            for row in applied_rows
         }
 
-        backup_path = create_database_backup(connection)
-        logger.info("Database backup created: %s", backup_path)
+        migration_by_version = {
+            path.stem.split("_", 1)[0]: path
+            for path in migration_files
+        }
 
-        # Read and execute the migration script.
-        migration_sql = MIGRATION_FILE.read_text(
-            encoding="utf-8"
+        # Do not silently proceed if an applied migration is missing.
+        missing_files = set(applied) - set(migration_by_version)
+
+        if missing_files:
+            raise RuntimeError(
+                "Previously applied migration files are missing: "
+                f"{sorted(missing_files)}"
+            )
+
+        pending = []
+
+        for migration_path in migration_files:
+            version = migration_path.stem.split("_", 1)[0]
+
+            migration_bytes = migration_path.read_bytes()
+            checksum = hashlib.sha256(
+                migration_bytes
+            ).hexdigest()
+
+            previous = applied.get(version)
+
+            if previous:
+                if previous["name"] != migration_path.name:
+                    raise RuntimeError(
+                        f"Migration {version} has been renamed. "
+                        "Do not rename an applied migration."
+                    )
+
+                if previous["checksum"] != checksum:
+                    raise RuntimeError(
+                        f"Applied migration {version} has been modified. "
+                        "Create a new migration instead."
+                    )
+
+                continue
+
+            pending.append(
+                (migration_path, version, checksum)
+            )
+
+        # Back up the original database before the first pending migration.
+        if pending:
+            backup_path = create_database_backup(
+                connection,
+                backup_dir,
+            )
+
+            logger.info(
+                "Database backup created: %s",
+                backup_path,
+            )
+
+        ensure_migration_history(connection)
+
+        applied_now = []
+
+        for migration_path, version, checksum in pending:
+            logger.info(
+                "Applying migration %s",
+                migration_path.name,
+            )
+
+            migration_sql = migration_path.read_text(
+                encoding="utf-8"
+            )
+
+            # Each migration controls its own SQL transaction.
+            connection.executescript(migration_sql)
+
+            # Validate referential integrity after the migration.
+            foreign_key_errors = connection.execute(
+                "PRAGMA foreign_key_check"
+            ).fetchall()
+
+            if foreign_key_errors:
+                raise RuntimeError(
+                    "Foreign key violations after migration "
+                    f"{migration_path.name}: {foreign_key_errors}"
+                )
+
+            connection.execute(
+                """
+                INSERT INTO schema_migrations (
+                    migration_version,
+                    migration_name,
+                    checksum_sha256,
+                    applied_at
+                )
+                VALUES (?, ?, ?, ?)
+                """,
+                (
+                    version,
+                    migration_path.name,
+                    checksum,
+                    datetime.now().astimezone().isoformat(),
+                ),
+            )
+
+            connection.commit()
+            applied_now.append(migration_path.name)
+
+            logger.info(
+                "Migration applied successfully: %s",
+                migration_path.name,
+            )
+
+        print("Migration process completed successfully.")
+        print(f"Migrations applied now: {applied_now}")
+        print(
+            f"Previously applied migrations: "
+            f"{len(applied) + len(pending) - len(applied_now)}"
         )
-        connection.executescript(migration_sql)
 
-        # Verify that no existing tables were removed.
-        final_tables = {
-            row[0]
-            for row in connection.execute("""
-                SELECT name
-                FROM sqlite_master
-                WHERE type = 'table'
-                  AND name NOT LIKE 'sqlite_%'
-            """).fetchall()
-        }
-
-        missing_tables = original_tables - final_tables
-
-        if missing_tables:
-            raise RuntimeError(
-                f"Original tables missing after migration: "
-                f"{sorted(missing_tables)}"
-            )
-
-        # Verify that both new tables exist.
-        missing_new_tables = NEW_TABLES - final_tables
-
-        if missing_new_tables:
-            raise RuntimeError(
-                f"New tables were not created: "
-                f"{sorted(missing_new_tables)}"
-            )
-
-        # Verify indexes.
-        indexes = {
-            row[0]
-            for row in connection.execute("""
-                SELECT name
-                FROM sqlite_master
-                WHERE type = 'index'
-            """).fetchall()
-        }
-
-        expected_indexes = {
-            "idx_approval_status",
-            "idx_approval_shipment",
-            "idx_audit_shipment",
-            "idx_audit_timestamp",
-        }
-
-        missing_indexes = expected_indexes - indexes
-
-        if missing_indexes:
-            raise RuntimeError(
-                f"Indexes missing: {sorted(missing_indexes)}"
-            )
-
-        # Verify foreign key integrity.
-        foreign_key_errors = connection.execute(
-            "PRAGMA foreign_key_check"
-        ).fetchall()
-
-        if foreign_key_errors:
-            raise RuntimeError(
-                f"Foreign key violations: {foreign_key_errors}"
-            )
-
-        logger.info(
-            "Migration successful. Original tables: %s, "
-            "final tables: %s",
-            len(original_tables),
-            len(final_tables),
-        )
-
-        print("Migration completed successfully.")
-        print(f"Original tables preserved: {len(original_tables)}")
-        print(f"New tables created: {sorted(NEW_TABLES)}")
-        print(f"Total tables now: {len(final_tables)}")
-        print(f"Backup: {backup_path}")
+        if backup_path:
+            print(f"Database backup: {backup_path}")
+        else:
+            print("No backup required; no pending migrations.")
 
     except Exception:
-        if connection is not None:
+        if connection is not None and connection.in_transaction:
             connection.rollback()
 
         logger.exception("Database migration failed.")
