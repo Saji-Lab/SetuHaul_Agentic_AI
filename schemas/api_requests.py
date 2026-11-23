@@ -23,24 +23,22 @@ class FleetRecommendationRequest(BaseModel):
 
 
 class AppointmentWorkflowRequest(BaseModel):
-    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+    model_config = ConfigDict(
+        str_strip_whitespace=True,
+        extra="forbid",
+    )
 
     context: ApprovalContext
     proposed_slot_id: str | None = None
-    requested_by: str = Field(min_length=1)
-    risk_level: Literal["LOW", "MEDIUM", "HIGH", "CRITICAL"] = "LOW"
-
+    risk_level: Literal[
+        "LOW", "MEDIUM", "HIGH", "CRITICAL"
+    ] = "LOW"
 
 class ApprovalReviewRequest(BaseModel):
-    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+    model_config = ConfigDict(
+        str_strip_whitespace=True,
+        extra="forbid",
+    )
 
     decision: Literal["APPROVED", "REJECTED"]
-    reviewed_by: str = Field(min_length=1)
     review_comments: str | None = None
-    actor_role: str = "OPERATIONS_MANAGER"
-
-
-class BookingExecutionRequest(BaseModel):
-    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
-
-    performed_by: str = Field(min_length=1)

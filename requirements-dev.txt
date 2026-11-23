@@ -1,0 +1,5 @@
+﻿-r requirements.txt
+
+pytest==9.2.0
+starlette==1.10.0
+httpx2==2.16.2
