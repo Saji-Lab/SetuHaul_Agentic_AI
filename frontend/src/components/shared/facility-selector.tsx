@@ -62,7 +62,7 @@ export function FacilitySelector({ facilities }: { facilities: Facility[] }) {
             ))}
             <div className="mt-1 flex items-start gap-2 border-t border-border px-2.5 py-2 text-xs text-muted-foreground">
               <Info className="mt-0.5 size-3.5 shrink-0" aria-hidden />
-              Filters Facilities, Docks, Fleet, Appointments, Exceptions, Approvals and Agent tasks. Other pages show
+              Filters Facilities, Docks, Fleet, Appointments, Exceptions, Approvals, Agent tasks and Analytics. Other pages show
               network-wide mock data.
             </div>
           </Menu.Popup>

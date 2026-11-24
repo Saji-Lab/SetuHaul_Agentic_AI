@@ -1,5 +1,6 @@
 import {
   AlertTriangle,
+  BarChart3,
   Bot,
   Building2,
   CalendarCheck,
@@ -37,6 +38,7 @@ export const navItems: NavItem[] = [
     facilityScoped: true,
     alsoMatches: ["/operations/agent-tasks"],
   },
+  { label: "Analytics", href: "/operations/analytics", icon: BarChart3, facilityScoped: true },
 ];
 
 const prefixesOf = (i: NavItem) => [i.href, ...(i.alsoMatches ?? [])];
