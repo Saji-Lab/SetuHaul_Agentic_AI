@@ -7,6 +7,7 @@ import type { Availability } from "@/types/driver";
 import { AvailabilityBadge } from "@/components/driver/driver-ui";
 import { EmptyState } from "@/components/operations/empty-state";
 import { Panel } from "@/components/operations/panel";
+import { useLiveCarrierDrivers } from "@/lib/use-live-data";
 import { controlClass } from "./carrier-shared";
 
 const headers = ["Driver ID", "Name", "Vehicle", "Availability", "Current shipment", "On-time (30 days)", "Exceptions"];
@@ -17,7 +18,8 @@ const availabilityOptions: [Availability, string][] = [
   ["off-duty", "Off duty"],
 ];
 
-export function CarrierDrivers({ drivers }: { drivers: CarrierDriver[] }) {
+export function CarrierDrivers({ drivers: seedDrivers }: { drivers: CarrierDriver[] }) {
+  const drivers = useLiveCarrierDrivers(seedDrivers);
   const [query, setQuery] = useState("");
   const [availability, setAvailability] = useState<Availability | "all">("all");
 

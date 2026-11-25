@@ -7,6 +7,7 @@ import { statusMeta } from "./badges";
 import { EmptyState } from "./empty-state";
 import { Pagination } from "./pagination";
 import { Panel } from "./panel";
+import { useLiveShipments } from "@/lib/use-live-data";
 import { ShipmentListTable } from "./shipment-list-table";
 
 const PAGE_SIZE = 10;
@@ -27,7 +28,8 @@ function matchesQuery(s: ShipmentSummary, query: string) {
  * Client Component: owns the filter and page state. Data arrives from the
  * server page as a prop, so this logic is independent of the data source.
  */
-export function ShipmentList({ shipments }: { shipments: ShipmentSummary[] }) {
+export function ShipmentList({ shipments: seedShipments }: { shipments: ShipmentSummary[] }) {
+  const shipments = useLiveShipments(seedShipments);
   const [query, setQuery] = useState("");
   const [status, setStatus] = useState<ShipmentStatus | "all">("all");
   const [carrier, setCarrier] = useState("all");

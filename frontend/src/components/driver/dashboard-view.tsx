@@ -6,6 +6,7 @@ import type { DriverProfile, DriverShipmentView } from "@/types/driver";
 import { MILESTONE_STAGES, STAGE_META } from "@/types/driver";
 import { formatDateTime, formatDuration } from "@/lib/format";
 import { findActiveShipment, isDelayed, isToday, pendingActions, type DriverBootstrap } from "@/lib/driver-shipments";
+import { useDomainState } from "@/lib/demo-store";
 import { cn } from "@/lib/utils";
 import { AvailabilityBadge, DriverCard } from "./driver-ui";
 import { ShipmentCard } from "./shipment-card";
@@ -63,6 +64,7 @@ function upcomingAppointments(shipments: DriverShipmentView[]): Appointment[] {
 
 export function DriverDashboard({ profile, data }: { profile: DriverProfile; data: DriverBootstrap }) {
   const shipments = useDriverShipments(data);
+  const domain = useDomainState();
   const now = data.seed.now;
   const active = findActiveShipment(shipments);
   const delayed = shipments.filter(isDelayed);
@@ -85,7 +87,7 @@ export function DriverDashboard({ profile, data }: { profile: DriverProfile; dat
               {profile.id} · {profile.carrier} · Truck {profile.vehicleId}
             </p>
           </div>
-          <AvailabilityBadge availability={profile.availability} />
+          <AvailabilityBadge availability={domain.drivers[profile.id]?.availability ?? profile.availability} />
         </div>
         <p className="mt-3 border-t border-border pt-3 text-sm text-muted-foreground">
           Driving time left today: <span className="font-semibold text-foreground">{profile.hoursRemaining} hours</span>. Demo identity and mock data.

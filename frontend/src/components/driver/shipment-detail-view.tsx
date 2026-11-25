@@ -6,6 +6,7 @@ import type { DriverShipmentBase } from "@/types/driver";
 import { formatDateTime, formatDuration } from "@/lib/format";
 import type { DriverBootstrap } from "@/lib/driver-shipments";
 import { StatusBadge } from "@/components/operations/badges";
+import { DeliveredArrival } from "@/components/delivered-arrival";
 import { BackLink, DriverCard, bigPrimaryClass, bigSecondaryClass } from "./driver-ui";
 import { DriverMilestones } from "./driver-milestones";
 import { EtaUpdateForm } from "./eta-update-form";
@@ -71,10 +72,16 @@ export function DriverShipmentDetail({ shipmentId, data }: { shipmentId: DriverS
                 <span className="block text-sm font-normal text-muted-foreground">Appointment {formatDateTime(shipment.delivery.at)}</span>
               </Row>
               <Row label="Planned ETA">{formatDateTime(shipment.plannedEta)}</Row>
-              <Row label="Current ETA">
-                {formatDateTime(shipment.eta)}
-                <span className="block text-sm font-normal text-muted-foreground">{appointmentNote}</span>
-              </Row>
+              {shipment.status === "delivered" ? (
+                <Row label="Delivered">
+                  <DeliveredArrival deliveredAt={shipment.stageTimes["delivery-completed"]} lastEta={shipment.eta} />
+                </Row>
+              ) : (
+                <Row label="Current ETA">
+                  {formatDateTime(shipment.eta)}
+                  <span className="block text-sm font-normal text-muted-foreground">{appointmentNote}</span>
+                </Row>
+              )}
             </dl>
           </DriverCard>
 

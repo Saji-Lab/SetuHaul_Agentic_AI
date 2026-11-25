@@ -25,9 +25,11 @@ export function ShipmentOverview({ shipment: s }: { shipment: ShipmentDetail }) 
         <Field label="Carrier">{s.carrier}</Field>
         <Field label="Planned ETA">{formatDateTime(s.plannedEta)}</Field>
         <Field label="Current ETA">
-          {s.status === "delivered" ? none : <EtaCell planned={s.plannedEta} eta={s.eta} />}
+          {s.status === "delivered" ? <span className="font-normal text-muted-foreground">None, shipment delivered</span> : <EtaCell planned={s.plannedEta} eta={s.eta} />}
         </Field>
-        <Field label="Actual arrival">{s.actualEta ? formatDateTime(s.actualEta) : none}</Field>
+        <Field label="Actual arrival">
+          {s.actualEta ? formatDateTime(s.actualEta) : s.status === "delivered" ? <span className="font-normal text-muted-foreground">Not recorded</span> : none}
+        </Field>
       </dl>
     </Panel>
   );

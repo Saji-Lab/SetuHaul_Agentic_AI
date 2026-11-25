@@ -40,6 +40,8 @@ export interface CarrierShipment {
   plannedEta: string;
   /** Minutes the ETA is later than plan (negative when early). */
   delayMinutes: number;
+  /** When the shipment was delivered. Only set once it is delivered; `eta` then holds the last estimate. */
+  actualEta?: string | null;
   exception: ShipmentException | null;
 }
 

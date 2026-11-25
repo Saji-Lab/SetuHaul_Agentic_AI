@@ -5,6 +5,7 @@ import { STAGE_META } from "@/types/driver";
 import { formatDateTime } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { StatusBadge } from "@/components/operations/badges";
+import { DeliveredArrival } from "@/components/delivered-arrival";
 import { ExceptionFlag } from "./driver-ui";
 
 /** Tappable summary of one assigned shipment. The whole card is the link. */
@@ -44,8 +45,10 @@ export function ShipmentCard({ shipment: s, highlight }: { shipment: DriverShipm
         </div>
         <div className="flex items-center gap-2">
           <Clock className="size-4 shrink-0 text-muted-foreground" aria-hidden />
-          <dt className="text-muted-foreground">ETA</dt>
-          <dd className="font-semibold">{formatDateTime(s.eta)}</dd>
+          <dt className="text-muted-foreground">{s.status === "delivered" ? "Delivered" : "ETA"}</dt>
+          <dd className="font-semibold">
+            {s.status === "delivered" ? <DeliveredArrival deliveredAt={s.stageTimes["delivery-completed"]} lastEta={s.eta} /> : formatDateTime(s.eta)}
+          </dd>
         </div>
         <div className="flex items-center gap-2">
           <dt className="text-muted-foreground">Step</dt>

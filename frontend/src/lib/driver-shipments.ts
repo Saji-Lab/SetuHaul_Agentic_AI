@@ -18,6 +18,8 @@ export interface SessionOverlay {
   stages: Record<string, MilestoneStage>;
   stageTimes: Record<string, Partial<Record<MilestoneStage, string>>>;
   etas: Record<string, string>;
+  /** Canonical shipment status from the shared store. When absent it is derived from the ETA. */
+  statuses?: Record<string, ShipmentStatus>;
   activity: DriverActivity[];
   exceptions: DriverExceptionRecord[];
 }
@@ -51,7 +53,7 @@ export function resolveShipments(data: DriverBootstrap, overlay: SessionOverlay)
   return data.shipments.map((base) => {
     const stage = overlay.stages[base.id] ?? base.initialStage;
     const eta = overlay.etas[base.id] ?? base.eta;
-    const status = resolveStatus(base, stage, eta, base.id in overlay.etas);
+    const status = overlay.statuses?.[base.id] ?? resolveStatus(base, stage, eta, base.id in overlay.etas);
     return {
       ...base,
       stage,

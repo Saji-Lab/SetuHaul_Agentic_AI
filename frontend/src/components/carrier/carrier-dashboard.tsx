@@ -1,3 +1,5 @@
+"use client";
+
 import Link from "next/link";
 import type { CarrierDashboardSnapshot, CarrierShipment } from "@/types/carrier";
 import type { Kpi } from "@/types/operations";
@@ -7,6 +9,7 @@ import { Panel } from "@/components/operations/panel";
 import { StatusBadge } from "@/components/operations/badges";
 import { EmptyState } from "@/components/operations/empty-state";
 import { CheckCircle2 } from "lucide-react";
+import { useLiveCarrierDashboard } from "@/lib/use-live-data";
 import { ExceptionCell, linkClass } from "./carrier-shared";
 
 function buildKpis(d: CarrierDashboardSnapshot): Kpi[] {
@@ -32,8 +35,14 @@ function ShipmentRows({ items }: { items: CarrierShipment[] }) {
           <div className="flex flex-col items-end gap-1">
             <StatusBadge status={s.status} />
             <span className="text-xs text-muted-foreground">
-              ETA {formatDateTime(s.eta)}
-              {s.delayMinutes > 0 && ` · ${formatDuration(s.delayMinutes)} late`}
+              {s.status === "delivered" ? (
+                <>Delivered {s.actualEta ? formatDateTime(s.actualEta) : "(time not recorded)"} · last ETA {formatDateTime(s.eta)}</>
+              ) : (
+                <>
+                  ETA {formatDateTime(s.eta)}
+                  {s.delayMinutes > 0 && ` · ${formatDuration(s.delayMinutes)} late`}
+                </>
+              )}
             </span>
           </div>
         </li>
@@ -42,7 +51,8 @@ function ShipmentRows({ items }: { items: CarrierShipment[] }) {
   );
 }
 
-export function CarrierDashboard({ data }: { data: CarrierDashboardSnapshot }) {
+export function CarrierDashboard({ data: seedData }: { data: CarrierDashboardSnapshot }) {
+  const data = useLiveCarrierDashboard(seedData);
   return (
     <div className="space-y-6">
       <div>

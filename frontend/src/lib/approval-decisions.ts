@@ -1,17 +1,23 @@
 "use client";
 
-// Session-only store for mock approval decisions.
+// Compatibility facade for mock approval decisions.
 //
-// Decisions never leave the browser: no request is made and nothing is persisted. The store
-// is module-level so the approval list, the review page and the exception detail agree after
-// client-side navigation; a full page reload restores the original mock records.
-// The server snapshot is always empty, so server-rendered HTML and first client render match.
+// Approvals now live in the shared domain store (`lib/demo-store.ts`); decisions are applied
+// through the `approval.decided` event and persisted in sessionStorage, so they survive a reload
+// in the same tab. This module keeps the original exports and signatures so the approval list,
+// review page and live-status badge need no changes. Nothing here owns state.
+//
+// The server snapshot is always empty, so server-rendered HTML and the first client render match.
 import { useSyncExternalStore } from "react";
+import { canTransitionApproval } from "@/domain/reducers/approvals";
+import { selectDecidedApprovals } from "@/domain/selectors/approvals";
 import type { ApprovalDecisionStatus, ApprovalRecord } from "@/types/operations";
+import { demoStore } from "@/lib/demo-store";
+import { createSeedState } from "@/services/mocks/mock-domain-state";
 
 export interface DecisionOverride {
   status: ApprovalDecisionStatus;
-  /** Naive local timestamp of when the mock decision was made in this session. */
+  /** Naive timestamp from the shared mock clock of when the mock decision was made. */
   decidedAt: string;
   decisionReason?: string;
 }
@@ -20,18 +26,14 @@ export type Decision = "approve" | "reject" | "execute";
 export type DecisionOverrides = Readonly<Record<string, DecisionOverride>>;
 
 const EMPTY: DecisionOverrides = {};
-let overrides: DecisionOverrides = EMPTY;
-const listeners = new Set<() => void>();
 
-function subscribe(listener: () => void) {
-  listeners.add(listener);
-  return () => {
-    listeners.delete(listener);
-  };
+function currentOverrides(): DecisionOverrides {
+  // Derived from the shared state against the seed; memoised, so the reference is stable between changes.
+  return selectDecidedApprovals(demoStore.getSnapshot(), createSeedState()) as DecisionOverrides;
 }
 
 export function useDecisionOverrides(): DecisionOverrides {
-  return useSyncExternalStore(subscribe, () => overrides, () => EMPTY);
+  return useSyncExternalStore(demoStore.subscribe, currentOverrides, () => EMPTY);
 }
 
 /** Returns the record with any session decision applied. */
@@ -40,20 +42,9 @@ export function applyOverride<T extends ApprovalRecord>(record: T, all: Decision
   return o ? { ...record, status: o.status, decidedAt: o.decidedAt, decisionReason: o.decisionReason } : record;
 }
 
-const transitions: Record<Decision, { from: ApprovalDecisionStatus; to: ApprovalDecisionStatus }> = {
-  approve: { from: "pending", to: "approved" },
-  reject: { from: "pending", to: "rejected" },
-  execute: { from: "approved", to: "executed" },
-};
-
 /** Whether `decision` is allowed from `status`. Only Pending can be approved/rejected; only Approved can be executed. */
 export function canDecide(status: ApprovalDecisionStatus, decision: Decision): boolean {
-  return transitions[decision].from === status;
-}
-
-function localTimestamp(): string {
-  const d = new Date();
-  return new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 19);
+  return canTransitionApproval(status, decision);
 }
 
 /**
@@ -61,18 +52,10 @@ function localTimestamp(): string {
  * from the record's current status, which also blocks duplicate decisions.
  */
 export function recordDecision(record: ApprovalRecord, decision: Decision, reason?: string): boolean {
-  const current = applyOverride(record, overrides);
-  if (!canDecide(current.status, decision)) return false;
-  const trimmed = reason?.trim();
-  overrides = {
-    ...overrides,
-    [record.id]: {
-      status: transitions[decision].to,
-      decidedAt: localTimestamp(),
-      // Keep an earlier rejection/approval reason context only for rejections.
-      decisionReason: decision === "reject" && trimmed ? trimmed : current.decisionReason,
-    },
-  };
-  listeners.forEach((l) => l());
-  return true;
+  const result = demoStore.dispatch({
+    type: "approval.decided",
+    entityId: record.id,
+    payload: { decision, reason },
+  });
+  return result.status === "applied";
 }

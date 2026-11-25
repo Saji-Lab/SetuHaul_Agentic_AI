@@ -165,7 +165,7 @@ function buildOperationalStatus(s: ShipmentSummary): string {
   return "On the road and tracking to the current ETA.";
 }
 
-function buildDetail(s: ShipmentSummary): ShipmentDetail {
+export function buildDetail(s: ShipmentSummary): ShipmentDetail {
   return {
     ...s,
     operationalStatus: buildOperationalStatus(s),

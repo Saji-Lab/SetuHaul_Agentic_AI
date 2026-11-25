@@ -1,78 +1,281 @@
 "use client";
 
-// Browser-session store for the simulated Driver Application.
-// Nothing here is sent anywhere: it lives in memory and sessionStorage for this tab only.
+// Driver session facade over the shared domain store (`lib/demo-store.ts`).
+//
+// Shipment milestones, ETAs, driver availability, timestamps and activity all live in the shared
+// store and are changed only by dispatching domain events. This module keeps the original public
+// API (`driverSession`, `useDriverSession`, `useSessionReady`, `mockNow`, `DriverSessionState`) and
+// owns just the genuinely driver-local UI state: signed-in flag and the chat conversation.
+// Nothing is sent anywhere; both stores live in this tab's sessionStorage.
 import { useSyncExternalStore } from "react";
-import { shiftTimestamp } from "@/lib/format";
+import { selectDriverDerived } from "@/domain/selectors/driver";
+import type { ShipmentStatus } from "@/types/operations";
+import { demoStore, type DemoStore, type StorageLike } from "@/lib/demo-store";
 import { canTransition, type SessionOverlay } from "@/lib/driver-shipments";
 import {
   EMPTY_CHAT_FLOW,
-  STAGE_META,
+  EXCEPTION_CATEGORY_LABELS,
+  type Availability,
   type ChatEffect,
   type ChatFlow,
   type ChatMessage,
-  type DriverActivity,
   type DriverExceptionRecord,
   type MilestoneStage,
 } from "@/types/driver";
 
-const STORAGE_KEY = "setuhaul.driver-demo.v1";
+const STORAGE_KEY = "setuhaul.driver-session.v2";
+/** Pre-8.2 key that held all driver state. It is ignored and removed. */
+const LEGACY_STORAGE_KEY = "setuhaul.driver-demo.v1";
 
-export interface DriverSessionState extends SessionOverlay {
+const STALE_MESSAGE = "This shipment has already moved on. Refresh the page.";
+const STEP_MESSAGE = "That step cannot be confirmed yet. Complete the earlier steps first.";
+const PAST_ETA_MESSAGE = "The new ETA can't be in the past.";
+
+/** The driver-only UI state. Everything else in `DriverSessionState` is derived from the shared store. */
+interface LocalState {
   signedIn: boolean;
-  /** Mock "now" when the session began, and the real time it began (ms). */
+  /** Mock "now" shown at sign-in. Informational; timestamps come from the shared clock. */
   baseNow: string | null;
-  startedAt: number;
+  /** Counter for chat message IDs. */
   seq: number;
   chatMessages: ChatMessage[];
   chatFlow: ChatFlow;
 }
 
-const INITIAL: DriverSessionState = {
-  signedIn: false,
-  baseNow: null,
-  startedAt: 0,
-  seq: 0,
-  stages: {},
-  stageTimes: {},
-  etas: {},
-  activity: [],
-  exceptions: [],
-  chatMessages: [],
-  chatFlow: EMPTY_CHAT_FLOW,
-};
+export interface DriverSessionState extends SessionOverlay, LocalState {
+  /** Canonical shipment statuses from the shared store. */
+  statuses: Record<string, ShipmentStatus>;
+}
 
-let state: DriverSessionState | null = null;
-const listeners = new Set<() => void>();
+const INITIAL_LOCAL: LocalState = { signedIn: false, baseNow: null, seq: 0, chatMessages: [], chatFlow: EMPTY_CHAT_FLOW };
 
-function load(): DriverSessionState {
-  if (state) return state;
+export interface DriverSessionOptions {
+  store?: DemoStore;
+  /** `null` disables persistence of the local state. Defaults to `window.sessionStorage` when available. */
+  storage?: StorageLike | null;
+}
+
+function defaultStorage(): StorageLike | null {
   try {
-    const raw = window.sessionStorage.getItem(STORAGE_KEY);
-    state = raw ? { ...INITIAL, ...(JSON.parse(raw) as Partial<DriverSessionState>) } : INITIAL;
+    return typeof window === "undefined" ? null : window.sessionStorage;
   } catch {
-    state = INITIAL;
+    return null;
   }
-  return state;
 }
 
-function commit(next: DriverSessionState) {
-  state = next;
-  try {
-    window.sessionStorage.setItem(STORAGE_KEY, JSON.stringify(next));
-  } catch {
-    // Storage may be unavailable (private mode); the in-memory state still works.
+export function createDriverSession(options: DriverSessionOptions = {}) {
+  const store = options.store ?? demoStore;
+  const storage = (): StorageLike | null => (options.storage === undefined ? defaultStorage() : options.storage);
+
+  let local: LocalState | null = null;
+  const listeners = new Set<() => void>();
+
+  function load(): LocalState {
+    if (local) return local;
+    local = INITIAL_LOCAL;
+    const s = storage();
+    if (!s) return local;
+    try {
+      s.removeItem(LEGACY_STORAGE_KEY);
+      const raw = s.getItem(STORAGE_KEY);
+      if (raw) {
+        const p = JSON.parse(raw) as Partial<LocalState>;
+        local = {
+          signedIn: p.signedIn === true,
+          baseNow: typeof p.baseNow === "string" ? p.baseNow : null,
+          seq: typeof p.seq === "number" ? p.seq : 0,
+          chatMessages: Array.isArray(p.chatMessages) ? p.chatMessages : [],
+          chatFlow: p.chatFlow && typeof p.chatFlow === "object" ? p.chatFlow : EMPTY_CHAT_FLOW,
+        };
+      }
+    } catch {
+      local = INITIAL_LOCAL;
+    }
+    return local;
   }
-  listeners.forEach((l) => l());
+
+  function commit(next: LocalState) {
+    local = next;
+    try {
+      storage()?.setItem(STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // Storage may be unavailable (private mode); the in-memory state still works.
+    }
+    listeners.forEach((l) => l());
+  }
+
+  // ---- combined snapshot: local UI state + overlay derived from the shared store ----
+
+  type Combined = DriverSessionState;
+  let cache: { local: LocalState; domain: object; value: Combined } | null = null;
+
+  function combine(l: LocalState, domain: ReturnType<DemoStore["getSnapshot"]>): Combined {
+    if (cache && cache.local === l && cache.domain === domain) return cache.value;
+    const derived = selectDriverDerived(domain);
+    const stages: Record<string, MilestoneStage> = {};
+    const etas: Record<string, string> = {};
+    const statuses: Record<string, ShipmentStatus> = {};
+    for (const s of Object.values(domain.shipments)) {
+      if (s.milestone) stages[s.id] = s.milestone;
+      etas[s.id] = s.eta;
+      statuses[s.id] = s.status;
+    }
+    const value: Combined = {
+      ...l,
+      stages,
+      etas,
+      statuses,
+      stageTimes: derived.stageTimes,
+      activity: derived.activity,
+      exceptions: derived.exceptions,
+    };
+    cache = { local: l, domain, value };
+    return value;
+  }
+
+  let serverCache: { domain: object; value: Combined } | null = null;
+  function getServerSnapshot(): Combined {
+    const domain = store.getServerSnapshot();
+    if (serverCache?.domain === domain) return serverCache.value;
+    const value = combine(INITIAL_LOCAL, domain);
+    cache = null; // the shared cache must not hold a server-only combination
+    serverCache = { domain, value };
+    return value;
+  }
+
+  const getSnapshot = (): Combined => combine(load(), store.getSnapshot());
+
+  function subscribe(listener: () => void) {
+    listeners.add(listener);
+    const unsubscribeStore = store.subscribe(listener);
+    return () => {
+      listeners.delete(listener);
+      unsubscribeStore();
+    };
+  }
+
+  // ---- actions ----
+
+  const currentEta = (shipmentId: string) => store.getSnapshot().shipments[shipmentId]?.eta;
+
+  const api = {
+    signIn(baseNow: string) {
+      commit({ ...INITIAL_LOCAL, signedIn: true, baseNow });
+    },
+
+    signOut() {
+      commit(INITIAL_LOCAL);
+    },
+
+    /** Moves a shipment one step forward. Returns an error message when the transition is not allowed. */
+    advanceStage(shipmentId: string, from: MilestoneStage, to: MilestoneStage): string | null {
+      const current = store.getSnapshot().shipments[shipmentId]?.milestone ?? from;
+      if (current !== from) return STALE_MESSAGE;
+      if (!canTransition(from, to)) return STEP_MESSAGE;
+      const result = store.dispatch({ type: "shipment.milestone.advanced", entityId: shipmentId, payload: { from, to } });
+      if (result.status === "applied") return null;
+      return result.rejection.code === "entity-immutable" ? STEP_MESSAGE : result.rejection.message;
+    },
+
+    /** Records a new ETA. Returns an error message when it is rejected, otherwise null. */
+    updateEta(shipmentId: string, eta: string, reason: string, comment: string): string | null {
+      if (eta < store.clock.now()) return PAST_ETA_MESSAGE;
+      const result = store.dispatch({
+        type: "shipment.eta.updated",
+        entityId: shipmentId,
+        payload: { eta, reason, ...(comment ? { comment } : {}) },
+      });
+      return result.status === "applied" ? null : result.rejection.message;
+    },
+
+    reportException(
+      input: Omit<DriverExceptionRecord, "id" | "reportedAt" | "source" | "simulated">,
+      source: "form" | "chat",
+    ): DriverExceptionRecord {
+      const count = selectDriverDerived(store.getSnapshot()).exceptions.length;
+      const record: DriverExceptionRecord = {
+        ...input,
+        id: `EX-SIM-${1001 + count}`,
+        reportedAt: store.clock.now(),
+        source,
+        simulated: true,
+      };
+      const reported = store.dispatch({ type: "driver.exception.reported", entityId: input.shipmentId, payload: { exception: record } });
+      if (reported.status === "applied" && input.revisedEta && input.revisedEta !== currentEta(input.shipmentId)) {
+        store.dispatch({
+          type: "shipment.eta.updated",
+          entityId: input.shipmentId,
+          causedBy: reported.event.id,
+          payload: { eta: input.revisedEta, reason: `Exception reported: ${EXCEPTION_CATEGORY_LABELS[input.category]}` },
+        });
+      }
+      return record;
+    },
+
+    /** Applies a confirmed chat proposal. Returns the created exception, if any. */
+    applyChatEffect(effect: ChatEffect): DriverExceptionRecord | null {
+      let created: DriverExceptionRecord | null = null;
+      if (effect.exception) {
+        created = api.reportException({ ...effect.exception, revisedEta: effect.newEta }, "chat");
+      }
+      const note = store.dispatch({
+        type: "driver.activity.logged",
+        entityId: effect.shipmentId,
+        payload: { kind: "chat", message: effect.activityMessage },
+      });
+      if (!effect.exception && effect.newEta && effect.newEta !== currentEta(effect.shipmentId)) {
+        store.dispatch({
+          type: "shipment.eta.updated",
+          entityId: effect.shipmentId,
+          causedBy: note.status === "applied" ? note.event.id : null,
+          payload: { eta: effect.newEta, reason: "Updated via chat" },
+        });
+      }
+      return created;
+    },
+
+    /** Changes a driver's availability in the shared driver record. Returns an error message or null. */
+    setAvailability(driverId: string, availability: Availability): string | null {
+      const result = store.dispatch({ type: "driver.availability.changed", entityId: driverId, payload: { availability } });
+      return result.status === "applied" ? null : result.rejection.message;
+    },
+
+    get: getSnapshot,
+
+    /** Appends chat messages (assigning ids and shared-clock times) and stores the new conversation flow. */
+    chatPush(drafts: Omit<ChatMessage, "id" | "at">[], chatFlow: ChatFlow, opening: ChatMessage[] = []) {
+      const s = load();
+      const at = store.clock.now();
+      const base = s.chatMessages.length > 0 ? s.chatMessages : opening;
+      const added = drafts.map((d, i) => ({ ...d, id: `msg-${s.seq + i + 1}`, at }));
+      commit({ ...s, seq: s.seq + drafts.length, chatMessages: [...base, ...added], chatFlow });
+    },
+
+    /** Marks the still-pending proposal card as confirmed or cancelled. */
+    chatResolveProposal(state: "confirmed" | "cancelled") {
+      const s = load();
+      commit({
+        ...s,
+        chatMessages: s.chatMessages.map((m) =>
+          m.card?.kind === "proposal" && m.card.state === "pending" ? { ...m, card: { ...m.card, state } } : m,
+        ),
+      });
+    },
+
+    chatClear() {
+      commit({ ...load(), chatMessages: [], chatFlow: EMPTY_CHAT_FLOW });
+    },
+  };
+
+  return { api, subscribe, getSnapshot, getServerSnapshot, now: () => store.clock.now() };
 }
 
-function subscribe(listener: () => void) {
-  listeners.add(listener);
-  return () => listeners.delete(listener);
-}
+const shared = createDriverSession();
+
+export const driverSession = shared.api;
 
 export function useDriverSession(): DriverSessionState {
-  return useSyncExternalStore(subscribe, load, () => INITIAL);
+  return useSyncExternalStore(shared.subscribe, shared.getSnapshot, shared.getServerSnapshot);
 }
 
 /** False during server render and hydration, true afterwards. Gates anything that reads the session. */
@@ -84,109 +287,7 @@ export function useSessionReady(): boolean {
   );
 }
 
-/** Mock clock: the dataset's "now" advanced by real elapsed minutes. Call from event handlers only. */
-function clock(s: DriverSessionState): string {
-  const elapsed = Math.floor((Date.now() - s.startedAt) / 60000);
-  return shiftTimestamp(s.baseNow ?? "2026-11-23T12:00:00", elapsed);
-}
-
+/** The shared mock clock's current time. Call from event handlers only (it changes between renders). */
 export function mockNow(): string {
-  return clock(load());
+  return shared.now();
 }
-
-function addActivity(s: DriverSessionState, a: Omit<DriverActivity, "id" | "at" | "simulated">): DriverSessionState {
-  const entry: DriverActivity = { ...a, id: `ACT-SIM-${s.seq + 1}`, at: clock(s), simulated: true };
-  return { ...s, seq: s.seq + 1, activity: [entry, ...s.activity] };
-}
-
-export const driverSession = {
-  signIn(baseNow: string) {
-    commit({ ...INITIAL, signedIn: true, baseNow, startedAt: Date.now() });
-  },
-
-  signOut() {
-    commit(INITIAL);
-  },
-
-  /** Moves a shipment one step forward. Returns an error message when the transition is not allowed. */
-  advanceStage(shipmentId: string, from: MilestoneStage, to: MilestoneStage): string | null {
-    const s = load();
-    if ((s.stages[shipmentId] ?? from) !== from) return "This shipment has already moved on. Refresh the page.";
-    if (!canTransition(from, to)) return "That step cannot be confirmed yet. Complete the earlier steps first.";
-    const withStage: DriverSessionState = {
-      ...s,
-      stages: { ...s.stages, [shipmentId]: to },
-      stageTimes: { ...s.stageTimes, [shipmentId]: { ...s.stageTimes[shipmentId], [to]: clock(s) } },
-    };
-    commit(addActivity(withStage, { shipmentId, kind: "milestone", message: `${STAGE_META[to].label} (simulated update)` }));
-    return null;
-  },
-
-  updateEta(shipmentId: string, eta: string, reason: string, comment: string) {
-    const s = load();
-    const message = `ETA changed to ${eta.replace("T", " ").slice(0, 16)}: ${reason}${comment ? ` (${comment})` : ""}`;
-    commit(addActivity({ ...s, etas: { ...s.etas, [shipmentId]: eta } }, { shipmentId, kind: "eta-update", message }));
-  },
-
-  reportException(
-    input: Omit<DriverExceptionRecord, "id" | "reportedAt" | "source" | "simulated">,
-    source: "form" | "chat",
-  ): DriverExceptionRecord {
-    const s = load();
-    const record: DriverExceptionRecord = {
-      ...input,
-      id: `EX-SIM-${1001 + s.exceptions.length}`,
-      reportedAt: clock(s),
-      source,
-      simulated: true,
-    };
-    const etas = input.revisedEta ? { ...s.etas, [input.shipmentId]: input.revisedEta } : s.etas;
-    commit(
-      addActivity(
-        { ...s, etas, exceptions: [record, ...s.exceptions] },
-        { shipmentId: input.shipmentId, kind: "exception", message: `Exception reported: ${input.description}` },
-      ),
-    );
-    return record;
-  },
-
-  /** Applies a confirmed chat proposal. Returns the created exception, if any. */
-  applyChatEffect(effect: ChatEffect): DriverExceptionRecord | null {
-    let created: DriverExceptionRecord | null = null;
-    if (effect.exception) {
-      created = driverSession.reportException({ ...effect.exception, revisedEta: effect.newEta }, "chat");
-    } else if (effect.newEta) {
-      const s = load();
-      commit({ ...s, etas: { ...s.etas, [effect.shipmentId]: effect.newEta } });
-    }
-    const s = load();
-    commit(addActivity(s, { shipmentId: effect.shipmentId, kind: "chat", message: effect.activityMessage }));
-    return created;
-  },
-
-  get: load,
-
-  /** Appends chat messages (assigning ids and mock-clock times) and stores the new conversation flow. */
-  chatPush(drafts: Omit<ChatMessage, "id" | "at">[], chatFlow: ChatFlow, opening: ChatMessage[] = []) {
-    const s = load();
-    const at = clock(s);
-    const base = s.chatMessages.length > 0 ? s.chatMessages : opening;
-    const added = drafts.map((d, i) => ({ ...d, id: `msg-${s.seq + i + 1}`, at }));
-    commit({ ...s, seq: s.seq + drafts.length, chatMessages: [...base, ...added], chatFlow });
-  },
-
-  /** Marks the still-pending proposal card as confirmed or cancelled. */
-  chatResolveProposal(state: "confirmed" | "cancelled") {
-    const s = load();
-    commit({
-      ...s,
-      chatMessages: s.chatMessages.map((m) =>
-        m.card?.kind === "proposal" && m.card.state === "pending" ? { ...m, card: { ...m.card, state } } : m,
-      ),
-    });
-  },
-
-  chatClear() {
-    commit({ ...load(), chatMessages: [], chatFlow: EMPTY_CHAT_FLOW });
-  },
-};

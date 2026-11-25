@@ -5,15 +5,18 @@ import { PackageSearch, Search, X } from "lucide-react";
 import type { CarrierShipment } from "@/types/carrier";
 import type { ShipmentStatus } from "@/types/operations";
 import { StatusBadge, statusMeta } from "@/components/operations/badges";
+import { DeliveredArrival } from "@/components/delivered-arrival";
 import { EmptyState } from "@/components/operations/empty-state";
 import { EtaCell } from "@/components/operations/eta-cell";
 import { Panel } from "@/components/operations/panel";
+import { useLiveCarrierShipments } from "@/lib/use-live-data";
 import { ExceptionCell, controlClass } from "./carrier-shared";
 
 const statusOptions = Object.entries(statusMeta) as [ShipmentStatus, { label: string }][];
 const headers = ["Shipment ID", "Driver", "Vehicle", "Origin", "Destination", "Status", "ETA", "Exception"];
 
-export function CarrierShipments({ shipments }: { shipments: CarrierShipment[] }) {
+export function CarrierShipments({ shipments: seedShipments }: { shipments: CarrierShipment[] }) {
+  const shipments = useLiveCarrierShipments(seedShipments);
   const [query, setQuery] = useState("");
   const [status, setStatus] = useState<ShipmentStatus | "all">("all");
   const [driver, setDriver] = useState("all");
@@ -94,7 +97,9 @@ export function CarrierShipments({ shipments }: { shipments: CarrierShipment[] }
                   <td className="px-5 py-3">{s.origin}</td>
                   <td className="px-5 py-3">{s.destination}</td>
                   <td className="px-5 py-3"><StatusBadge status={s.status} /></td>
-                  <td className="px-5 py-3"><EtaCell planned={s.plannedEta} eta={s.eta} /></td>
+                  <td className="px-5 py-3">
+                    {s.status === "delivered" ? <DeliveredArrival deliveredAt={s.actualEta} lastEta={s.eta} /> : <EtaCell planned={s.plannedEta} eta={s.eta} />}
+                  </td>
                   <td className="px-5 py-3"><ExceptionCell exception={s.exception} /></td>
                 </tr>
               ))}

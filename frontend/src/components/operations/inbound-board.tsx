@@ -1,7 +1,10 @@
+"use client";
+
 import Link from "next/link";
 import { Ban, CircleCheck, Clock, Hourglass, Truck, type LucideIcon } from "lucide-react";
 import type { InboundShipment, InboundStage } from "@/types/operations";
 import { formatDateTime } from "@/lib/format";
+import { useLiveInbound } from "@/lib/use-live-data";
 import { cn } from "@/lib/utils";
 import { StatusBadge } from "./badges";
 import { EmptyState } from "./empty-state";
@@ -64,8 +67,9 @@ function StageTable({ items, stage }: { items: InboundShipment[]; stage: Inbound
   );
 }
 
-/** Server-rendered board: summary tiles plus one table per inbound stage. */
-export function InboundBoard({ items }: { items: InboundShipment[] }) {
+/** Board of summary tiles plus one table per inbound stage. Stages follow the shared shipment state. */
+export function InboundBoard({ items: seedItems }: { items: InboundShipment[] }) {
+  const items = useLiveInbound(seedItems);
   const byStage = (id: InboundStage) => items.filter((i) => i.stage === id);
 
   return (
