@@ -1,12 +1,24 @@
+﻿# Python environment and cache
 .venv/
 __pycache__/
 *.pyc
+
+# Environment and secrets
 .env
+.env.*
+!.env.example
+
+# IDE
 .vscode/
+
+# Local databases
 *.db
 *.sqlite
 *.sqlite3
+
+# Logs
 logs/*.log
+
 # Temporary development files
 *.bak
 *.backup
@@ -18,11 +30,10 @@ bedrock_nova_test.py
 test_agent_context.py
 test_agent_setup.py
 
-# Generated AgentCore deployment package
-SetuHaulAgentCore/dist/
-
-# Local AgentCore CLI state
-SetuHaulAgentCore/agentcore/.cli/
-
 # Local backup files
 app.py.pre_full_security_backup
+
+# Generated AgentCore deployment files
+SetuHaulAgentCore/dist/
+SetuHaulAgentCore/agentcore/.cli/
+SetuHaulAgentCore/agentcore/cdk/cdk.out/
