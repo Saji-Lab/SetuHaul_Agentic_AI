@@ -1,23 +1,28 @@
-
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, Field, ConfigDict, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    field_validator,
+    model_validator,
+)
 
 
 class ExceptionRequest(BaseModel):
 
     model_config = ConfigDict(
         str_strip_whitespace=True,
-        extra="forbid"
+        extra="forbid",
     )
 
-    # Identifiers
-    driver_id: str = Field(min_length=1)
+    # Driver identity is derived from authenticated identity.
+    # Exception status is assigned by the backend as OPEN.
+
     thread_id: str = Field(min_length=1)
     shipment_id: str | None = Field(default=None, min_length=1)
 
-    # Exception details
     exception_type: Literal[
         "DELAY",
         "BREAKDOWN",
@@ -25,51 +30,36 @@ class ExceptionRequest(BaseModel):
         "WEATHER",
         "EARLY_ARRIVAL",
         "DOCK_UNAVAILABLE",
-        "UNKNOWN"
+        "UNKNOWN",
     ]
 
     description: str = Field(min_length=1)
 
-    # Reported delay
     reported_delay_min: int | None = Field(
         default=None,
         ge=0,
-        strict=True
+        strict=True,
     )
 
-    # Timestamps
     reported_at: datetime | None = None
     declared_eta_ts: datetime | None = None
     earliest_acceptable_ts: datetime | None = None
     latest_acceptable_ts: datetime | None = None
 
-    # Classification
     severity_code: Literal[
         "LOW",
         "MEDIUM",
         "HIGH",
-        "CRITICAL"
+        "CRITICAL",
     ] = "MEDIUM"
 
-    exception_status: Literal[
-        "OPEN",
-        "NEEDS_INFORMATION",
-        "SLOT_OPTIONS_SHARED",
-        "WAITING_CONFIRMATION",
-        "RESOLVED",
-        "ESCALATED",
-        "DUPLICATE",
-        "CANCELLED"
-    ] = "OPEN"
-
-    # Duplicate prevention
     dedupe_key: str | None = None
 
     @field_validator(
         "reported_at",
         "declared_eta_ts",
         "earliest_acceptable_ts",
-        "latest_acceptable_ts"
+        "latest_acceptable_ts",
     )
     @classmethod
     def validate_timezone(cls, value):
@@ -77,6 +67,7 @@ class ExceptionRequest(BaseModel):
             raise ValueError(
                 "Timestamp must include a timezone."
             )
+
         return value
 
     @model_validator(mode="after")

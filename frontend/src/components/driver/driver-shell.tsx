@@ -1,11 +1,12 @@
 "use client";
 
-import { useEffect } from "react";
+import { useEffect, useSyncExternalStore } from "react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { Bot, Home, LogOut, Package, TriangleAlert, type LucideIcon } from "lucide-react";
 import type { DriverProfile } from "@/types/driver";
 import { driverSession, useDriverSession, useSessionReady } from "@/lib/driver-session";
+import { cognitoConfigured, getAccessToken, signOut as cognitoSignOut } from "@/lib/api/cognito-auth";
 import { cn } from "@/lib/utils";
 import { BrandLogo } from "@/components/shared/brand-logo";
 
@@ -26,14 +27,19 @@ export function DriverShell({ profile, children }: { profile: DriverProfile; chi
   const router = useRouter();
   const pathname = usePathname();
   const ready = useSessionReady();
-  const { signedIn } = useDriverSession();
+  const demo = useDriverSession();
+  const live = cognitoConfigured();
+  // Live mode: the single Cognito session (shared with /driver/chat) is the only sign-in; no demo identity.
+  const liveSignedIn = useSyncExternalStore(() => () => {}, () => getAccessToken() !== null, () => false);
+  const signedIn = live ? liveSignedIn : demo.signedIn;
 
   useEffect(() => {
     if (ready && !signedIn) router.replace("/driver/login");
   }, [ready, signedIn, router]);
 
   const signOut = () => {
-    driverSession.signOut();
+    if (live) cognitoSignOut();
+    else driverSession.signOut();
     router.replace("/driver/login");
   };
 
@@ -62,8 +68,14 @@ export function DriverShell({ profile, children }: { profile: DriverProfile; chi
           </nav>
           <div className="flex items-center gap-2">
             <span className="hidden text-right text-xs leading-tight sm:block">
-              <span className="block font-semibold">{profile.name}</span>
-              <span className="text-muted-foreground">{profile.id} · demo identity</span>
+              {live ? (
+                <span className="font-semibold">Signed in</span>
+              ) : (
+                <>
+                  <span className="block font-semibold">{profile.name}</span>
+                  <span className="text-muted-foreground">{profile.id} · demo identity</span>
+                </>
+              )}
             </span>
             <button
               type="button"

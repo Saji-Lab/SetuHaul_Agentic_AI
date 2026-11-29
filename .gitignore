@@ -7,3 +7,16 @@ __pycache__/
 *.sqlite
 *.sqlite3
 logs/*.log
+# SetuHaul local secrets and generated files
+.env
+.env.*
+!.env.example
+.venv/
+__pycache__/
+*.pyc
+*.db
+*.sqlite
+*.sqlite3
+SetuHaulAgentCore/dist/
+SetuHaulAgentCore/agentcore/.cli/
+SetuHaulAgentCore/agentcore/cdk/cdk.out/

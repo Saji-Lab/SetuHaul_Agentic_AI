@@ -158,20 +158,74 @@ def require_roles(
     return role_dependency
 
 
-def require_facility_access(
+def authorize_facility_access(
+    facility_id: str,
+    current_user: dict[str, Any],
     permission: Literal["view", "manage"] = "view",
-) -> Callable[..., dict[str, Any]]:
+) -> dict[str, Any]:
     """
-    Create a dependency that enforces facility-level permissions.
+    Authorize access to a facility using SetuHaul permissions.
 
     ADMIN:
         Can access all facilities.
 
     COORDINATOR:
-        Must have an explicit facility permission.
+        Requires explicit facility permission.
 
     DRIVER:
-        Cannot access the operations facility endpoints.
+        Cannot access operations facilities.
+    """
+
+    if not facility_id or not facility_id.strip():
+        raise ValueError("Facility ID cannot be empty.")
+
+    if permission not in {"view", "manage"}:
+        raise ValueError(
+            "Facility permission must be 'view' or 'manage'."
+        )
+
+    role = current_user.get("app_role")
+
+    # Admin has system-wide facility access.
+    if role == "ADMIN":
+        return current_user
+
+    # Only Coordinators receive facility assignments.
+    if role != "COORDINATOR":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You cannot access operations facilities.",
+        )
+
+    permission_column = (
+        "can_view" if permission == "view" else "can_manage"
+    )
+
+    facility_access = current_user.get(
+        "facility_access",
+        [],
+    )
+
+    has_permission = any(
+        access.get("facility_id") == facility_id
+        and bool(access.get(permission_column))
+        for access in facility_access
+    )
+
+    if not has_permission:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You do not have the required facility permission.",
+        )
+
+    return current_user
+
+
+def require_facility_access(
+    permission: Literal["view", "manage"] = "view",
+) -> Callable[..., dict[str, Any]]:
+    """
+    Create a FastAPI dependency for facility-level authorization.
     """
 
     if permission not in {"view", "manage"}:
@@ -179,44 +233,16 @@ def require_facility_access(
             "Facility permission must be 'view' or 'manage'."
         )
 
-    permission_column = (
-        "can_view" if permission == "view" else "can_manage"
-    )
-
     def facility_dependency(
         facility_id: str,
         current_user: dict[str, Any] = Depends(get_current_user),
     ) -> dict[str, Any]:
 
-        # Admin has system-wide facility access.
-        if current_user["app_role"] == "ADMIN":
-            return current_user
-
-        # Only Coordinators can receive facility assignments.
-        if current_user["app_role"] != "COORDINATOR":
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="You cannot access operations facilities.",
-            )
-
-        facility_access = current_user.get(
-            "facility_access",
-            [],
+        return authorize_facility_access(
+            facility_id=facility_id,
+            current_user=current_user,
+            permission=permission,
         )
-
-        has_permission = any(
-            access.get("facility_id") == facility_id
-            and bool(access.get(permission_column))
-            for access in facility_access
-        )
-
-        if not has_permission:
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="You do not have the required facility permission.",
-            )
-
-        return current_user
 
     return facility_dependency
 def authorize_shipment_access(

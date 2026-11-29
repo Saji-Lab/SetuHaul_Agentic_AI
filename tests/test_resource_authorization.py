@@ -455,3 +455,71 @@ def test_admin_can_manage_any_approval(monkeypatch):
     )
 
     assert result["app_role"] == "ADMIN"
+def test_coordinator_can_view_assigned_facility_directly():
+    user = coordinator_with_access(
+        facility_id="F001",
+        can_view=True,
+        can_manage=False,
+    )
+
+    result = security.authorize_facility_access(
+        facility_id="F001",
+        current_user=user,
+        permission="view",
+    )
+
+    assert result["user_id"] == "USER001"
+
+
+def test_coordinator_cannot_view_unassigned_facility_directly():
+    user = coordinator_with_access(facility_id="F001")
+
+    with pytest.raises(HTTPException) as error:
+        security.authorize_facility_access(
+            facility_id="F002",
+            current_user=user,
+            permission="view",
+        )
+
+    assert error.value.status_code == 403
+
+
+def test_coordinator_can_manage_assigned_facility():
+    user = coordinator_with_access(
+        facility_id="F001",
+        can_view=True,
+        can_manage=True,
+    )
+
+    result = security.authorize_facility_access(
+        facility_id="F001",
+        current_user=user,
+        permission="manage",
+    )
+
+    assert result["user_id"] == "USER001"
+
+
+def test_admin_can_manage_any_facility_directly():
+    user = make_user(role="ADMIN")
+
+    result = security.authorize_facility_access(
+        facility_id="F999",
+        current_user=user,
+        permission="manage",
+    )
+
+    assert result["app_role"] == "ADMIN"
+
+
+def test_driver_cannot_access_facility_directly():
+    user = make_user(role="DRIVER")
+
+    with pytest.raises(HTTPException) as error:
+        security.authorize_facility_access(
+            facility_id="F001",
+            current_user=user,
+            permission="view",
+        )
+
+    assert error.value.status_code == 403

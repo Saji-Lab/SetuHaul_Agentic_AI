@@ -1,4 +1,5 @@
 
+import os
 import sqlite3
 import logging
 from pathlib import Path
@@ -7,7 +8,10 @@ logger = logging.getLogger(__name__)
 
 # Resolve the database file location
 BASE_DIR = Path(__file__).resolve().parent
-DB_PATH = BASE_DIR / "setuhaul_freight_operations.db"
+DB_PATH = Path(
+    os.getenv("SETUHAUL_DB_PATH", "").strip()
+    or BASE_DIR / "setuhaul_freight_operations.db"
+)
 
 # Database configuration
 CONNECTION_TIMEOUT = 10
