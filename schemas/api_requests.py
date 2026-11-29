@@ -42,3 +42,20 @@ class ApprovalReviewRequest(BaseModel):
 
     decision: Literal["APPROVED", "REJECTED"]
     review_comments: str | None = None
+
+class ChatMessageRequest(BaseModel):
+    model_config = ConfigDict(
+        str_strip_whitespace=True,
+        extra="forbid",
+    )
+
+    message_text: str = Field(
+        min_length=1,
+        max_length=4000,
+    )
+
+    external_message_id: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=200,
+    )

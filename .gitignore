@@ -7,3 +7,22 @@ __pycache__/
 *.sqlite
 *.sqlite3
 logs/*.log
+# Temporary development files
+*.bak
+*.backup
+agent_file_inventory.txt
+agent_implementation_context.txt
+bedrock-request.json
+bedrock_first_test.py
+bedrock_nova_test.py
+test_agent_context.py
+test_agent_setup.py
+
+# Generated AgentCore deployment package
+SetuHaulAgentCore/dist/
+
+# Local AgentCore CLI state
+SetuHaulAgentCore/agentcore/.cli/
+
+# Local backup files
+app.py.pre_full_security_backup

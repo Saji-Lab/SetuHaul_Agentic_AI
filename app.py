@@ -1,15 +1,31 @@
+
 import logging
+
+from dotenv import load_dotenv
+
+# Load backend environment variables before application imports.
+load_dotenv()
 
 from fastapi import Depends, FastAPI, HTTPException, Response
 
 from observability.logging_config import configure_logging
 
 from repositories.shipment_repository import get_shipment_by_id
+from repositories.chat_repository import (
+       get_active_shipments_for_driver,
+    get_or_create_shipment_conversation,
+    get_messages_for_conversation,
+    save_chat_message,
+    save_agent_chat_message,
+)
+
+from agents.driver_exception_agent import run_driver_exception_agent
 
 from schemas.api_requests import (
     FleetRecommendationRequest,
     AppointmentWorkflowRequest,
     ApprovalReviewRequest,
+    ChatMessageRequest,
     )
 from schemas.exception import ExceptionRequest
 from schemas.eta import ETAUpdateRequest
@@ -174,6 +190,282 @@ def health_check():
         "status": "healthy",
         "application": "SetuHaul Logistics Agentic AI",
     }
+
+
+# ---------------------------------------------------------
+# Driver Chat
+# ---------------------------------------------------------
+
+@app.get(
+    "/driver/chat/shipments",
+    tags=["Driver Chat"],
+)
+def get_driver_chat_shipments(
+    current_user: dict = Depends(require_roles("DRIVER")),
+):
+    """List eligible shipments for the authenticated driver."""
+
+    driver_id = current_user.get("driver_id")
+
+    if not driver_id:
+        raise HTTPException(
+            status_code=403,
+            detail="Authenticated driver has no driver mapping.",
+        )
+
+    try:
+        shipments = get_active_shipments_for_driver(driver_id)
+
+        return {
+            "success": True,
+            "count": len(shipments),
+            "data": shipments,
+        }
+
+    except Exception as exc:
+        logger.exception("Unable to retrieve driver chat shipments.")
+
+        raise HTTPException(
+            status_code=500,
+            detail="Unable to retrieve eligible shipments.",
+        ) from exc
+
+
+@app.post(
+    "/driver/chat/shipments/{shipment_id}/conversation",
+    tags=["Driver Chat"],
+)
+def open_driver_chat_conversation(
+    shipment_id: str,
+    current_user: dict = Depends(require_roles("DRIVER")),
+):
+    """Retrieve or create a conversation for an eligible shipment."""
+
+    driver_id = current_user.get("driver_id")
+
+    if not driver_id:
+        raise HTTPException(
+            status_code=403,
+            detail="Authenticated driver has no driver mapping.",
+        )
+
+    try:
+        result = get_or_create_shipment_conversation(
+            driver_id=driver_id,
+            shipment_id=shipment_id,
+        )
+
+        return {
+            "success": True,
+            **result,
+        }
+
+    except ValueError as exc:
+        message = str(exc)
+
+        if "does not exist" in message:
+            status_code = 404
+        elif "not assigned" in message:
+            status_code = 403
+        elif "not eligible" in message:
+            status_code = 409
+        else:
+            status_code = 400
+
+        raise HTTPException(
+            status_code=status_code,
+            detail=message,
+        ) from exc
+
+    except Exception as exc:
+        logger.exception("Unable to open driver chat conversation.")
+
+        raise HTTPException(
+            status_code=500,
+            detail="Unable to open conversation.",
+        ) from exc
+
+
+@app.get(
+    "/driver/chat/conversations/{thread_id}/messages",
+    tags=["Driver Chat"],
+)
+def get_driver_chat_messages(
+    thread_id: str,
+    current_user: dict = Depends(require_roles("DRIVER")),
+):
+    """Retrieve messages for the authenticated driver's conversation."""
+
+    driver_id = current_user.get("driver_id")
+
+    if not driver_id:
+        raise HTTPException(
+            status_code=403,
+            detail="Authenticated driver has no driver mapping.",
+        )
+
+    try:
+        messages = get_messages_for_conversation(
+            driver_id=driver_id,
+            thread_id=thread_id,
+        )
+
+        return {
+            "success": True,
+            "count": len(messages),
+            "data": messages,
+        }
+
+    except ValueError as exc:
+        message = str(exc)
+
+        if "does not exist" in message or "access is denied" in message:
+            status_code = 404
+        elif "no longer eligible" in message:
+            status_code = 409
+        elif "no longer active" in message:
+            status_code = 409
+        else:
+            status_code = 400
+
+        raise HTTPException(
+            status_code=status_code,
+            detail=message,
+        ) from exc
+
+    except Exception as exc:
+        logger.exception("Unable to retrieve driver chat messages.")
+
+        raise HTTPException(
+            status_code=500,
+            detail="Unable to retrieve conversation messages.",
+        ) from exc
+
+@app.post(
+    "/driver/chat/conversations/{thread_id}/messages",
+    tags=["Driver Chat"],
+)
+def send_driver_chat_message(
+    thread_id: str,
+    request: ChatMessageRequest,
+    current_user: dict = Depends(require_roles("DRIVER")),
+):
+    """Persist a driver message and generate an AI response."""
+
+    driver_id = current_user.get("driver_id")
+
+    if not driver_id:
+        raise HTTPException(
+            status_code=403,
+            detail="Authenticated driver has no driver mapping.",
+        )
+
+    try:
+        # Save the driver's message first.
+        driver_result = save_chat_message(
+            driver_id=driver_id,
+            thread_id=thread_id,
+            message_text=request.message_text,
+            external_message_id=request.external_message_id,
+        )
+
+        # A retried request must never execute agent tools a second time.
+        if not driver_result.get("created"):
+            history = get_messages_for_conversation(
+                driver_id=driver_id,
+                thread_id=thread_id,
+            )
+            existing_agent_reply = next(
+                (
+                    item for item in reversed(history)
+                    if item.get("sender_type") == "AGENT"
+                ),
+                None,
+            )
+            return {
+                "success": True,
+                "duplicate": True,
+                "driver_message": driver_result.get("message"),
+                "agent_status": "already_processed" if existing_agent_reply else "not_reprocessed",
+                "agent_message": existing_agent_reply,
+            }
+
+        # Fetch the shared shipment conversation history.
+        history = get_messages_for_conversation(
+            driver_id=driver_id,
+            thread_id=thread_id,
+        )
+
+        try:
+            # Identity and shipment are resolved from trusted backend context.
+            agent_text = run_driver_exception_agent(
+                driver_id=driver_id,
+                thread_id=thread_id,
+                history=history,
+            )
+
+            # Persist the AI response into the same shipment conversation.
+            agent_result = save_agent_chat_message(
+                driver_id=driver_id,
+                thread_id=thread_id,
+                message_text=agent_text,
+            )
+
+            return {
+                "success": True,
+                "duplicate": False,
+                "driver_message": driver_result.get("message"),
+                "agent_status": "completed",
+                "agent_message": agent_result.get("message"),
+            }
+
+        except Exception:
+            # The driver message remains saved even if inference fails.
+            logger.exception(
+                "Driver Exception Agent failed for conversation %s.",
+                thread_id,
+            )
+            return {
+                "success": True,
+                "duplicate": False,
+                "driver_message": driver_result.get("message"),
+                "agent_status": "unavailable",
+                "agent_message": None,
+                "agent_error": (
+                    "Your message was received, but the assistant could not "
+                    "respond right now. Operations may need to review it."
+                ),
+            }
+
+    except ValueError as exc:
+        message = str(exc)
+
+        if "access is denied" in message:
+            status_code = 403
+        elif "does not exist" in message:
+            status_code = 404
+        elif "no longer eligible" in message or "no longer active" in message:
+            status_code = 409
+        else:
+            status_code = 400
+
+        raise HTTPException(
+            status_code=status_code,
+            detail=message,
+        ) from exc
+
+    except HTTPException:
+        raise
+
+    except Exception as exc:
+        logger.exception(
+            "Unable to process driver message for conversation %s.",
+            thread_id,
+        )
+        raise HTTPException(
+            status_code=500,
+            detail="Unable to process driver message.",
+        ) from exc
 
 
 # ---------------------------------------------------------
