@@ -8,8 +8,10 @@
 // owns just the genuinely driver-local UI state: signed-in flag and the chat conversation.
 // Nothing is sent anywhere; both stores live in this tab's sessionStorage.
 import { useSyncExternalStore } from "react";
+import { selectAgentTasksForException, nextAgentTaskId } from "@/domain/selectors/agents";
 import { selectDriverDerived } from "@/domain/selectors/driver";
-import type { ShipmentStatus } from "@/types/operations";
+import { findReusableException, nextExceptionId, resolveShipmentFacility } from "@/domain/selectors/exceptions";
+import type { AgentTaskRecord, ExceptionRecord, ExceptionSeverity, ShipmentStatus } from "@/types/operations";
 import { demoStore, type DemoStore, type StorageLike } from "@/lib/demo-store";
 import { canTransition, type SessionOverlay } from "@/lib/driver-shipments";
 import {
@@ -20,6 +22,7 @@ import {
   type ChatFlow,
   type ChatMessage,
   type DriverExceptionRecord,
+  type ExceptionCategory,
   type MilestoneStage,
 } from "@/types/driver";
 
@@ -30,6 +33,75 @@ const LEGACY_STORAGE_KEY = "setuhaul.driver-demo.v1";
 const STALE_MESSAGE = "This shipment has already moved on. Refresh the page.";
 const STEP_MESSAGE = "That step cannot be confirmed yet. Complete the earlier steps first.";
 const PAST_ETA_MESSAGE = "The new ETA can't be in the past.";
+
+// ---- driver report -> Operations records (simulated; no model and no dispatcher involved) ----
+
+/** The existing Exception Resolution Agent that receives driver-raised exceptions. */
+const RESOLUTION_AGENT = { id: "AGT-106", name: "Exception Resolution Agent" } as const;
+
+const BASE_SEVERITY: Record<ExceptionCategory, ExceptionSeverity> = {
+  "vehicle-breakdown": "high",
+  "weather-delay": "medium",
+  "traffic-delay": "medium",
+  "appointment-delay": "medium",
+  "vehicle-app-issue": "low",
+  other: "low",
+};
+const SEVERITY_ORDER: ExceptionSeverity[] = ["low", "medium", "high", "critical"];
+
+/** Category sets the base severity; a delay of four hours or more raises it one level. */
+function severityFor(r: DriverExceptionRecord): ExceptionSeverity {
+  const base = SEVERITY_ORDER.indexOf(BASE_SEVERITY[r.category]);
+  const bump = r.delayMinutes >= 240 ? 1 : 0;
+  return SEVERITY_ORDER[Math.min(SEVERITY_ORDER.length - 1, base + bump)];
+}
+
+const RECOMMENDED_ACTION: Record<ExceptionCategory, string> = {
+  "vehicle-breakdown": "Arrange roadside support or a replacement vehicle and review the dock appointment.",
+  "traffic-delay": "Confirm the revised ETA and check whether the dock appointment is still achievable.",
+  "weather-delay": "Monitor conditions, confirm the revised ETA and re-time the dock slot if needed.",
+  "appointment-delay": "Ask the facility for the next free dock slot and update the appointment.",
+  "vehicle-app-issue": "Confirm the driver can continue using the carrier's backup process.",
+  other: "Contact the driver and decide the next step.",
+};
+
+function buildOperationsException(r: DriverExceptionRecord, id: string, facilityId: string, carrier: string): ExceptionRecord {
+  return {
+    id,
+    type: EXCEPTION_CATEGORY_LABELS[r.category],
+    severity: severityFor(r),
+    status: "open",
+    shipmentId: r.shipmentId,
+    facilityId,
+    carrier,
+    detectedAt: r.reportedAt,
+    owner: null,
+    recommendedAction: RECOMMENDED_ACTION[r.category],
+    approvalId: null,
+    category: r.category,
+    source: "driver",
+  };
+}
+
+function buildAgentTask(r: DriverExceptionRecord, id: string, exceptionId: string, facilityId: string, priority: ExceptionSeverity): AgentTaskRecord {
+  return {
+    id,
+    agentId: RESOLUTION_AGENT.id,
+    agentName: RESOLUTION_AGENT.name,
+    type: "Exception investigation",
+    shipmentId: r.shipmentId,
+    exceptionId,
+    approvalId: null,
+    facilityId,
+    status: "queued",
+    priority,
+    createdAt: r.reportedAt,
+    startedAt: null,
+    completedAt: null,
+    durationMinutes: null,
+    resultSummary: `Queued (simulated): investigate the ${EXCEPTION_CATEGORY_LABELS[r.category].toLowerCase()} the driver reported on ${r.shipmentId}.`,
+  };
+}
 
 /** The driver-only UI state. Everything else in `DriverSessionState` is derived from the shared store. */
 interface LocalState {
@@ -188,25 +260,70 @@ export function createDriverSession(options: DriverSessionOptions = {}) {
       return result.status === "applied" ? null : result.rejection.message;
     },
 
+    /**
+     * Records a driver report and escalates it to Operations, all through domain events:
+     *
+     *   driver.exception.reported            root, carries the Operations exception and task IDs
+     *   ├─ shipment.eta.updated              when the report revises the ETA
+     *   └─ exception.created                 skipped when an open/investigating exception of the same
+     *      │                                 category already exists on the shipment (it is reused)
+     *      └─ agent-task.created             skipped when the exception already has any agent task
+     *
+     * Operations IDs (`EX-3xxx`, `TK-6xxx`) are chosen here, before dispatch, so they are part of the
+     * persisted events and replay identically after a reload.
+     */
     reportException(
-      input: Omit<DriverExceptionRecord, "id" | "reportedAt" | "source" | "simulated">,
+      input: Omit<DriverExceptionRecord, "id" | "reportedAt" | "source" | "simulated" | "operationsExceptionId" | "agentTaskId">,
       source: "form" | "chat",
     ): DriverExceptionRecord {
-      const count = selectDriverDerived(store.getSnapshot()).exceptions.length;
+      const before = store.getSnapshot();
+      const count = selectDriverDerived(before).exceptions.length;
+      const reusable = before.shipments[input.shipmentId] ? findReusableException(before, input.shipmentId, input.category) : undefined;
+      const exceptionId = reusable?.id ?? nextExceptionId(before);
+      const existingTask = reusable ? selectAgentTasksForException(before, reusable.id)[0] : undefined;
+      const taskId = existingTask?.id ?? nextAgentTaskId(before);
+
       const record: DriverExceptionRecord = {
         ...input,
         id: `EX-SIM-${1001 + count}`,
         reportedAt: store.clock.now(),
         source,
         simulated: true,
+        operationsExceptionId: exceptionId,
+        agentTaskId: taskId,
       };
       const reported = store.dispatch({ type: "driver.exception.reported", entityId: input.shipmentId, payload: { exception: record } });
-      if (reported.status === "applied" && input.revisedEta && input.revisedEta !== currentEta(input.shipmentId)) {
+      if (reported.status !== "applied") return record;
+
+      if (input.revisedEta && input.revisedEta !== currentEta(input.shipmentId)) {
         store.dispatch({
           type: "shipment.eta.updated",
           entityId: input.shipmentId,
           causedBy: reported.event.id,
           payload: { eta: input.revisedEta, reason: `Exception reported: ${EXCEPTION_CATEGORY_LABELS[input.category]}` },
+        });
+      }
+
+      const shipment = before.shipments[input.shipmentId];
+      const facilityId = reusable?.facilityId ?? resolveShipmentFacility(before, input.shipmentId);
+      let cause = reported.event.id;
+      if (!reusable) {
+        const created = store.dispatch({
+          type: "exception.created",
+          entityId: exceptionId,
+          causedBy: cause,
+          payload: { exception: buildOperationsException(record, exceptionId, facilityId, shipment.carrier) },
+        });
+        if (created.status !== "applied") return record;
+        cause = created.event.id;
+      }
+      if (!existingTask) {
+        const severity = reusable?.severity ?? severityFor(record);
+        store.dispatch({
+          type: "agent-task.created",
+          entityId: taskId,
+          causedBy: cause,
+          payload: { task: buildAgentTask(record, taskId, exceptionId, facilityId, severity) },
         });
       }
       return record;

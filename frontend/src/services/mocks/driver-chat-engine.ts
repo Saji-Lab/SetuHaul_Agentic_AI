@@ -553,7 +553,7 @@ export function confirmProposal(flow: ChatFlow, shipments: DriverShipmentView[])
 /** Builds the success reply once the session has applied a confirmed effect. */
 export function confirmationReply(p: ChatProposal, record: DriverExceptionRecord | null, statusLabel: string): ReplyDraft {
   const lines = [
-    record ? `Exception ${record.id} created (simulated, not sent to Operations).` : "Activity entry added (simulated, not sent to Operations).",
+    record ? `Exception ${record.operationsExceptionId ?? record.id} logged in Operations and queued for the Exception Resolution Agent (simulated).` : "Activity entry added (simulated; no real dispatcher is contacted).",
     p.delayMinutes > 0 ? `New ETA: ${formatDateTime(p.revisedEta)}.` : "ETA unchanged.",
     `Shipment status: ${statusLabel}.`,
   ];

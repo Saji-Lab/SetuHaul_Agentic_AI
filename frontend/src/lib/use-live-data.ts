@@ -5,16 +5,37 @@
 import { useMemo } from "react";
 import { useDomainState } from "@/lib/demo-store";
 import {
+  liveAgentTasks,
   liveCarrierDashboard,
   liveCarrierDrivers,
   liveCarrierShipments,
   liveDetail,
+  liveExceptions,
   liveInbound,
   liveSummaries,
 } from "@/lib/live-shipments";
 import { createSeedState } from "@/services/mocks/mock-domain-state";
 import type { CarrierDashboardSnapshot, CarrierDriver, CarrierShipment } from "@/types/carrier";
-import type { InboundShipment, ShipmentDetail, ShipmentSummary } from "@/types/operations";
+import type {
+  AgentTaskRecord,
+  ExceptionRecord,
+  FacilityScope,
+  InboundShipment,
+  ShipmentDetail,
+  ShipmentSummary,
+} from "@/types/operations";
+
+/** Seed exceptions plus those created in this session (e.g. from a driver report). */
+export function useLiveExceptions(seed: ExceptionRecord[], scope?: FacilityScope): ExceptionRecord[] {
+  const state = useDomainState();
+  return useMemo(() => liveExceptions(seed, state, scope), [seed, state, scope]);
+}
+
+/** Seed agent tasks plus those created in this session. */
+export function useLiveAgentTasks(seed: AgentTaskRecord[], scope?: FacilityScope): AgentTaskRecord[] {
+  const state = useDomainState();
+  return useMemo(() => liveAgentTasks(seed, state, scope), [seed, state, scope]);
+}
 
 export function useLiveShipments(shipments: ShipmentSummary[]): ShipmentSummary[] {
   const state = useDomainState();

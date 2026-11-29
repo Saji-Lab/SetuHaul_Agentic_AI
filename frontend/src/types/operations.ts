@@ -2,6 +2,8 @@
 // These describe what the UI needs. They are NOT a backend API contract;
 // a future FastAPI adapter is responsible for mapping its responses to them.
 
+import type { ExceptionCategory } from "./driver";
+
 export type ShipmentStatus = "in-transit" | "delivered" | "delayed" | "scheduled";
 
 export type Severity = "low" | "medium" | "high";
@@ -328,6 +330,10 @@ export interface ExceptionRecord {
   recommendedAction: string;
   /** The related approval request, if one was raised. */
   approvalId: string | null;
+  /** Set on exceptions created from a driver report; seeded records leave it unset. */
+  category?: ExceptionCategory;
+  /** "driver" for records created from a driver report. Unset for seeded records. */
+  source?: "driver";
 }
 
 export type InvestigationEventKind =

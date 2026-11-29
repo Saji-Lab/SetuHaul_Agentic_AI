@@ -29,6 +29,7 @@ import type {
   InvestigationEvent,
   ShipmentSummary,
 } from "@/types/operations";
+import { EXCEPTION_CATEGORY_LABELS, type DriverExceptionRecord } from "@/types/driver";
 import { diffMinutes, shiftTimestamp } from "@/lib/format";
 import { facilities } from "./mock-data";
 import { getDockSnapshot } from "./mock-facility-ops";
@@ -713,3 +714,62 @@ function assertMockIntegrity() {
   if (problems.length > 0) throw new Error(`Mock data integrity: ${problems.join("; ")}`);
 }
 assertMockIntegrity();
+
+// ------------------------------------------------------------------ generated (runtime) exceptions
+
+/**
+ * Detail view for an exception created at runtime, e.g. from a driver report. There is no hand-written
+ * seed for it, so every line is derived from the record, the shipment and the driver's own reports.
+ */
+export function buildGeneratedExceptionDetail(
+  rec: ExceptionRecord,
+  shipment: ShipmentSummary,
+  reports: DriverExceptionRecord[],
+): ExceptionDetail {
+  const ordered = [...reports].sort((a, b) => a.reportedAt.localeCompare(b.reportedAt));
+  const first = ordered[0];
+  const reportLine = (r: DriverExceptionRecord) =>
+    `${r.description} (${r.location}${r.delayMinutes > 0 ? `, about ${r.delayMinutes} min delay` : ""})`;
+  const observations = ordered.length
+    ? ordered.map((r) => `Driver report ${r.id}: ${reportLine(r)}`)
+    : [`${rec.type} recorded for ${rec.shipmentId}.`];
+  const closed = rec.status === "resolved" || rec.status === "closed";
+
+  return {
+    ...rec,
+    shipment,
+    timeline: [
+      {
+        id: `${rec.id}-detected`,
+        kind: "detected",
+        label: "Exception detected",
+        at: rec.detectedAt,
+        detail: `${rec.type} reported by the driver of ${rec.shipmentId}.`,
+        simulated: false,
+      },
+      {
+        id: `${rec.id}-monitoring`,
+        kind: "monitoring",
+        label: "Operations record created",
+        at: shiftTimestamp(rec.detectedAt, 1),
+        detail: "Created automatically from the driver report (simulated). An agent task was queued for investigation.",
+        simulated: true,
+      },
+    ],
+    evidence: {
+      observations,
+      shipmentEvents: ordered.map((r) => ({ at: r.reportedAt, text: `Driver report ${r.id}: ${EXCEPTION_CATEGORY_LABELS[r.category]}` })),
+      delayMinutes: Math.max(0, diffMinutes(shipment.plannedEta, shipment.eta)),
+      facilityContext: closed ? null : dockContextFor(rec.shipmentId, rec.facilityId),
+    },
+    investigation: {
+      problemSummary: first
+        ? `The driver reported a ${rec.type.toLowerCase()} on ${rec.shipmentId}: ${first.description}`
+        : `A ${rec.type.toLowerCase()} was recorded on ${rec.shipmentId}.`,
+      contributingFactors: ordered.map((r) => `Reported location: ${r.location}`),
+      suggestedAction: rec.recommendedAction,
+      confidencePct: 60,
+      supportingEvidence: ordered.flatMap((r) => (r.notes ? [`Driver notes: ${r.notes}`] : [])),
+    },
+  };
+}

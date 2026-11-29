@@ -116,6 +116,10 @@ export interface DriverExceptionRecord {
   reportedAt: string;
   source: "form" | "chat" | "operations";
   simulated: boolean;
+  /** Operations exception this report created or was merged into. Unset on records that predate the link. */
+  operationsExceptionId?: string;
+  /** Agent task linked to that exception. */
+  agentTaskId?: string;
 }
 
 /** A shipment with this session's changes applied. */

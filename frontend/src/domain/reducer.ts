@@ -5,7 +5,7 @@
 // (duplicate IDs, causal linkage) and bookkeeping (processed IDs, activity log).
 import type { DomainEvent, DomainEventType } from "./events";
 import type { ActivityEntry, DomainState } from "./state";
-import { handleAgentTaskUpdated } from "./reducers/agents";
+import { handleAgentTaskCreated, handleAgentTaskUpdated } from "./reducers/agents";
 import { handleAppointmentChanged } from "./reducers/appointments";
 import { handleApprovalDecided } from "./reducers/approvals";
 import { handleDockAssigned } from "./reducers/docks";
@@ -34,6 +34,7 @@ const handlers: Handlers = {
   "dock.assigned": handleDockAssigned,
   "recommendation.decided": handleRecommendationDecided,
   "agent-task.updated": handleAgentTaskUpdated,
+  "agent-task.created": handleAgentTaskCreated,
   "vehicle.assigned": handleVehicleAssigned,
   "driver.availability.changed": handleDriverAvailability,
   "driver.exception.reported": handleDriverExceptionReported,

@@ -7,10 +7,42 @@ import type { DomainState } from "@/domain/state";
 import { selectDriverDerived } from "@/domain/selectors/driver";
 import type { CarrierDashboardSnapshot, CarrierDriver, CarrierShipment } from "@/types/carrier";
 import { STAGE_META, type MilestoneStage } from "@/types/driver";
-import type { InboundShipment, ShipmentDetail, ShipmentMilestone, ShipmentSummary } from "@/types/operations";
+import type {
+  AgentTaskRecord,
+  ExceptionRecord,
+  FacilityScope,
+  InboundShipment,
+  ShipmentDetail,
+  ShipmentMilestone,
+  ShipmentSummary,
+} from "@/types/operations";
 import { diffMinutes } from "@/lib/format";
 import { carrierShipments as carrierShipmentSeeds } from "@/services/mocks/mock-carrier";
 import { buildDetail } from "@/services/mocks/mock-shipment-ops";
+
+const inScope = (scope: FacilityScope) => (r: { facilityId: string }) => !scope || scope === "all" || r.facilityId === scope;
+
+/**
+ * The server-rendered exception list plus any exceptions created in this session, each shared-store
+ * version winning over its seed. Same facility scope as the server list; newest detected first.
+ * With an untouched state it returns `seed` itself.
+ */
+export function liveExceptions(seed: ExceptionRecord[], state: DomainState, scope?: FacilityScope): ExceptionRecord[] {
+  const seedIds = new Set(seed.map((e) => e.id));
+  const generated = Object.values(state.exceptions).filter((e) => !seedIds.has(e.id) && inScope(scope)(e));
+  const current = seed.map((e) => state.exceptions[e.id] ?? e);
+  if (generated.length === 0 && current.every((e, i) => e === seed[i])) return seed;
+  return [...generated, ...current].sort((a, b) => b.detectedAt.localeCompare(a.detectedAt));
+}
+
+/** Same merge for agent tasks. Newest created first, matching the server list. */
+export function liveAgentTasks(seed: AgentTaskRecord[], state: DomainState, scope?: FacilityScope): AgentTaskRecord[] {
+  const seedIds = new Set(seed.map((t) => t.id));
+  const generated = Object.values(state.agentTasks).filter((t) => !seedIds.has(t.id) && inScope(scope)(t));
+  const current = seed.map((t) => state.agentTasks[t.id] ?? t);
+  if (generated.length === 0 && current.every((t, i) => t === seed[i])) return seed;
+  return [...generated, ...current].sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id));
+}
 
 type Shipping = Pick<ShipmentSummary, "id" | "eta" | "status" | "actualEta">;
 

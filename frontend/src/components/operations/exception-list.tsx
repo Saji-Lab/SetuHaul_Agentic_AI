@@ -6,6 +6,7 @@ import { SearchX, Search, X } from "lucide-react";
 import type { ExceptionRecord, ExceptionSeverity, ExceptionStatus, Facility, FacilityScope } from "@/types/operations";
 import { formatDateTime } from "@/lib/format";
 import { withFacility } from "@/lib/facility-scope";
+import { useLiveExceptions } from "@/lib/use-live-data";
 import { EmptyState } from "./empty-state";
 import {
   ApprovalLink,
@@ -36,7 +37,7 @@ function matches(e: ExceptionRecord, q: string, facilities: Facility[]) {
  * `?facility=` URL parameter, so choosing a facility re-renders the server page with that scope.
  */
 export function ExceptionList({
-  items,
+  items: seedItems,
   facilities,
   scope,
 }: {
@@ -44,6 +45,8 @@ export function ExceptionList({
   facilities: Facility[];
   scope: FacilityScope;
 }) {
+  // Seed rows plus exceptions created this session (e.g. from a driver report), from the shared store.
+  const items = useLiveExceptions(seedItems, scope);
   const router = useRouter();
   const pathname = usePathname();
   const [query, setQuery] = useState("");

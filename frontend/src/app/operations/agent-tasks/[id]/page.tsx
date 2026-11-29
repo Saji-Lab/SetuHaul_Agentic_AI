@@ -1,17 +1,10 @@
 import type { Metadata } from "next";
 import { Suspense } from "react";
-import Link from "next/link";
 import { notFound } from "next/navigation";
-import { ArrowLeft } from "lucide-react";
-import {
-  ExecutionTimeline,
-  LinkedRecordsPanel,
-  ResultPanel,
-  TaskOverview,
-  ToolCallHistory,
-} from "@/components/operations/agent-task-panels";
-import { FacilityMismatchNotice, MockNotice } from "@/components/operations/exception-approval-shared";
-import { parseFacilityParam, withFacility } from "@/lib/facility-scope";
+import { AgentTaskDetailView } from "@/components/operations/agent-task-panels";
+import { GeneratedAgentTaskDetail } from "@/components/operations/generated-record-detail";
+import { isGeneratedTaskId } from "@/lib/generated-ids";
+import { parseFacilityParam } from "@/lib/facility-scope";
 import { operationsService } from "@/services/operations";
 
 type Props = {
@@ -47,47 +40,17 @@ function DetailSkeleton() {
 }
 
 async function AgentTaskContent({ params, searchParams }: Props) {
-  const { id } = await params;
+  const id = decodeURIComponent((await params).id);
   const scope = parseFacilityParam((await searchParams).facility);
   const [task, facilities] = await Promise.all([
-    operationsService.getAgentTaskDetail(decodeURIComponent(id)),
+    operationsService.getAgentTaskDetail(id),
     operationsService.getFacilities(),
   ]);
-  if (!task) notFound();
+  if (!task) {
+    // Tasks created in this browser session (e.g. from a driver exception) exist only in the client store.
+    if (isGeneratedTaskId(id)) return <GeneratedAgentTaskDetail id={id} facilities={facilities} scope={scope} />;
+    notFound();
+  }
 
-  return (
-    <div className="space-y-6">
-      <Link
-        href={withFacility("/operations/agents", scope)}
-        className="inline-flex items-center gap-1.5 rounded text-sm font-medium text-muted-foreground outline-none hover:text-foreground focus-visible:ring-3 focus-visible:ring-ring/50"
-      >
-        <ArrowLeft className="size-4" aria-hidden /> Back to Agent Command Center
-      </Link>
-
-      <div>
-        <h1 className="font-mono text-2xl font-semibold tracking-tight">{task.id}</h1>
-        <p className="mt-1 text-sm text-muted-foreground">
-          {task.type} · {task.agentName}
-        </p>
-      </div>
-
-      <FacilityMismatchNotice scope={scope} recordFacilityId={task.facilityId} facilities={facilities} />
-      <MockNotice>
-        <span className="font-medium">Simulated agent activity.</span> The timeline, tool calls, findings and confidence
-        score are illustrative sample content, not a runtime trace or real model output. No tool was executed.
-      </MockNotice>
-
-      <div className="grid items-start gap-6 xl:grid-cols-3">
-        <div className="space-y-6 xl:col-span-2">
-          <TaskOverview task={task} facilities={facilities} scope={scope} />
-          <ResultPanel task={task} />
-          <ToolCallHistory task={task} />
-        </div>
-        <div className="space-y-6">
-          <LinkedRecordsPanel task={task} scope={scope} />
-          <ExecutionTimeline task={task} />
-        </div>
-      </div>
-    </div>
-  );
+  return <AgentTaskDetailView task={task} facilities={facilities} scope={scope} />;
 }

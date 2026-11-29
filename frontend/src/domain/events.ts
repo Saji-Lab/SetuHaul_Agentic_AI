@@ -4,6 +4,7 @@
 // in `reducer.ts`. Events carry no behaviour. IDs and timestamps are supplied by the caller
 // (the shared demo store, which owns the single mock clock), never generated here.
 import type {
+  AgentTaskRecord,
   AgentTaskStatus,
   AppointmentSlot,
   AppointmentStatus,
@@ -46,11 +47,17 @@ export type AppointmentChangedEvent = EventBase<
 export type DockAssignedEvent = EventBase<"dock.assigned", { assignment: DockAssignment | null; scheduledArrival?: string | null }>;
 export type RecommendationDecidedEvent = EventBase<"recommendation.decided", { decision: RecommendationDecision }>;
 export type AgentTaskUpdatedEvent = EventBase<"agent-task.updated", { status: AgentTaskStatus; resultSummary?: string }>;
+/** A new agent task. The ID is supplied by the caller and persisted with the event; it must start as `queued`. */
+export type AgentTaskCreatedEvent = EventBase<"agent-task.created", { task: AgentTaskRecord }>;
 /** `shipmentId: null` releases the vehicle. */
 export type VehicleAssignedEvent = EventBase<"vehicle.assigned", { shipmentId: string | null; summary?: string }>;
 export type DriverAvailabilityChangedEvent = EventBase<"driver.availability.changed", { availability: Availability }>;
 
-/** A driver-reported exception. Kept in the activity stream; it does not create an Operations exception. */
+/**
+ * A driver-reported exception. Kept in the activity stream. It changes no entity itself: the
+ * Operations exception and agent task are separate `exception.created` / `agent-task.created`
+ * events caused by this one (see `driverSession.reportException`).
+ */
 export type DriverExceptionReportedEvent = EventBase<"driver.exception.reported", { exception: DriverExceptionRecord }>;
 /** A driver-facing note on a shipment, e.g. a confirmed chat action. */
 export type DriverActivityLoggedEvent = EventBase<"driver.activity.logged", { kind: ActivityKind; message: string }>;
@@ -65,6 +72,7 @@ export type DomainEvent =
   | DockAssignedEvent
   | RecommendationDecidedEvent
   | AgentTaskUpdatedEvent
+  | AgentTaskCreatedEvent
   | VehicleAssignedEvent
   | DriverAvailabilityChangedEvent
   | DriverExceptionReportedEvent
@@ -82,6 +90,7 @@ export const DOMAIN_EVENT_TYPES: readonly DomainEventType[] = [
   "dock.assigned",
   "recommendation.decided",
   "agent-task.updated",
+  "agent-task.created",
   "vehicle.assigned",
   "driver.availability.changed",
   "driver.exception.reported",

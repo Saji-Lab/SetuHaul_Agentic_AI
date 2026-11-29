@@ -1,5 +1,5 @@
 import Link from "next/link";
-import { ArrowUpRight } from "lucide-react";
+import { ArrowLeft, ArrowUpRight } from "lucide-react";
 import type { AgentTaskDetail, Facility, FacilityScope } from "@/types/operations";
 import { formatDateTime } from "@/lib/format";
 import { withFacility } from "@/lib/facility-scope";
@@ -9,7 +9,9 @@ import {
   ConfidenceMeter,
   ExceptionLink,
   ExceptionStatusBadge,
+  FacilityMismatchNotice,
   Field,
+  MockNotice,
   SimulatedTag,
   facilityName,
 } from "./exception-approval-shared";
@@ -181,5 +183,44 @@ export function LinkedRecordsPanel({ task, scope }: { task: AgentTaskDetail; sco
         )}
       </div>
     </Panel>
+  );
+}
+
+/** The full agent task detail layout. Shared by the server page and the client fallback for generated tasks. */
+export function AgentTaskDetailView({ task, facilities, scope }: { task: AgentTaskDetail; facilities: Facility[]; scope: FacilityScope }) {
+  return (
+    <div className="space-y-6">
+      <Link
+        href={withFacility("/operations/agents", scope)}
+        className="inline-flex items-center gap-1.5 rounded text-sm font-medium text-muted-foreground outline-none hover:text-foreground focus-visible:ring-3 focus-visible:ring-ring/50"
+      >
+        <ArrowLeft className="size-4" aria-hidden /> Back to Agent Command Center
+      </Link>
+
+      <div>
+        <h1 className="font-mono text-2xl font-semibold tracking-tight">{task.id}</h1>
+        <p className="mt-1 text-sm text-muted-foreground">
+          {task.type} · {task.agentName}
+        </p>
+      </div>
+
+      <FacilityMismatchNotice scope={scope} recordFacilityId={task.facilityId} facilities={facilities} />
+      <MockNotice>
+        <span className="font-medium">Simulated agent activity.</span> The timeline, tool calls, findings and confidence
+        score are illustrative sample content, not a runtime trace or real model output. No tool was executed.
+      </MockNotice>
+
+      <div className="grid items-start gap-6 xl:grid-cols-3">
+        <div className="space-y-6 xl:col-span-2">
+          <TaskOverview task={task} facilities={facilities} scope={scope} />
+          <ResultPanel task={task} />
+          <ToolCallHistory task={task} />
+        </div>
+        <div className="space-y-6">
+          <LinkedRecordsPanel task={task} scope={scope} />
+          <ExecutionTimeline task={task} />
+        </div>
+      </div>
+    </div>
   );
 }

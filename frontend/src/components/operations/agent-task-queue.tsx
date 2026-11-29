@@ -4,6 +4,7 @@ import { useMemo, useState } from "react";
 import { ListX, Search, X } from "lucide-react";
 import type { AgentRecord, AgentTaskPriority, AgentTaskRecord, AgentTaskStatus, Facility, FacilityScope } from "@/types/operations";
 import { formatDateTime } from "@/lib/format";
+import { useLiveAgentTasks } from "@/lib/use-live-data";
 import { EmptyState } from "./empty-state";
 import { exceptionSeverityMeta, facilityCode } from "./exception-approval-shared";
 import { ShipmentLink, controlClass, secondaryButtonClass, thClass } from "./facility-shared";
@@ -17,7 +18,7 @@ const priorities = Object.keys(exceptionSeverityMeta) as AgentTaskPriority[];
 
 /** Client Component: owns search, filter and page state. Tasks arrive already scoped to the facility. */
 export function AgentTaskQueue({
-  tasks,
+  tasks: seedTasks,
   agents,
   facilities,
   scope,
@@ -27,6 +28,8 @@ export function AgentTaskQueue({
   facilities: Facility[];
   scope: FacilityScope;
 }) {
+  // Seed tasks plus tasks created this session (e.g. from a driver exception), from the shared store.
+  const tasks = useLiveAgentTasks(seedTasks, scope);
   const [query, setQuery] = useState("");
   const [agentId, setAgentId] = useState("all");
   const [status, setStatus] = useState<AgentTaskStatus | "all">("all");

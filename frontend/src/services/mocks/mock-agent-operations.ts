@@ -31,7 +31,9 @@ import type {
   AgentToolCallStatus,
   AgentToolId,
   AgentStatus,
+  ExceptionRecord,
   FacilityScope,
+  ShipmentSummary,
 } from "@/types/operations";
 import { diffMinutes, shiftTimestamp } from "@/lib/format";
 import { facilities } from "./mock-data";
@@ -700,4 +702,44 @@ export function getAgentTaskDetail(id: string): AgentTaskDetail | null {
 export function getAgentActivity(facilityId: FacilityScope): AgentActivitySnapshot {
   const scope = normaliseScope(facilityId);
   return { asOf: MOCK_NOW, scope: scope ?? "all", items: allActivity.filter(inScope(scope)) };
+}
+
+// ------------------------------------------------------------------ generated (runtime) tasks
+
+/**
+ * Detail view for an agent task created at runtime. No agent runs, so the task has no tool calls and
+ * only the lifecycle events its record supports. `null` when the task's agent is not in the registry.
+ */
+export function buildGeneratedTaskDetail(
+  task: AgentTaskRecord,
+  exception: ExceptionRecord | null,
+  shipment: ShipmentSummary,
+): AgentTaskDetail | null {
+  const agent = agentRecords.find((a) => a.id === task.agentId);
+  if (!agent) return null;
+  const events: AgentTaskEvent[] = [];
+  const push = (kind: AgentTaskEvent["kind"], label: string, detail: string, when: string, state: AgentTaskEvent["state"] = "done") =>
+    events.push({ id: `${task.id}-E${events.length + 1}`, kind, label, detail, at: when, state });
+  push("created", "Task created", `Created from a driver exception report on ${task.shipmentId} (simulated).`, task.createdAt);
+  push("assigned", "Agent assigned", `Assigned to ${task.agentName}.`, at(task.createdAt, 15));
+  if (task.startedAt) push("investigation-started", "Investigation started", `${task.type} began (simulated).`, task.startedAt, task.status === "running" ? "in-progress" : "done");
+  if (task.status === "completed" && task.completedAt) push("completed", "Task completed", task.resultSummary, task.completedAt);
+  if (task.status === "failed" && task.completedAt) push("failed", "Task failed", task.resultSummary, task.completedAt, "failed");
+  if (task.status === "cancelled" && task.completedAt) push("cancelled", "Task cancelled", task.resultSummary, task.completedAt, "failed");
+
+  return {
+    ...task,
+    agent,
+    shipment,
+    exception,
+    approval: null,
+    events,
+    toolCalls: [],
+    result: {
+      summary: task.resultSummary,
+      findings: exception ? [`${exception.type} on ${task.shipmentId}, ${exception.status}.`, "Waiting for the agent to pick the task up (simulated)."] : [],
+      recommendedAction: null,
+      confidencePct: null,
+    },
+  };
 }

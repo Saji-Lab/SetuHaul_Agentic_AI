@@ -1,5 +1,5 @@
 import Link from "next/link";
-import { ArrowRight, Check, ClipboardCheck, Sparkles } from "lucide-react";
+import { ArrowLeft, ArrowRight, Check, ClipboardCheck, Sparkles } from "lucide-react";
 import type { ApprovalRecord, ExceptionDetail, Facility, FacilityScope } from "@/types/operations";
 import { formatDateTime, formatDuration } from "@/lib/format";
 import { withFacility } from "@/lib/facility-scope";
@@ -11,7 +11,9 @@ import {
   ConfidenceMeter,
   ExceptionSeverityBadge,
   ExceptionStatusBadge,
+  FacilityMismatchNotice,
   Field,
+  MockNotice,
   SimulatedTag,
   facilityName,
 } from "./exception-approval-shared";
@@ -96,7 +98,7 @@ export function InvestigationTimeline({ exception: e }: { exception: ExceptionDe
 export function BulletList({ items }: { items: string[] }) {
   return (
     <ul className="list-disc space-y-1 pl-5 text-sm">
-      {items.map((t) => <li key={t}>{t}</li>)}
+      {items.map((t, index) => <li key={`${t}-${index}`}>{t}</li>)}
     </ul>
   );
 }
@@ -194,5 +196,59 @@ export function NextActionPanel({
         </p>
       </div>
     </Panel>
+  );
+}
+
+/** The full exception detail layout. Shared by the server page and the client fallback for generated exceptions. */
+export function ExceptionDetailView({
+  exception,
+  facilities,
+  approval,
+  scope,
+}: {
+  exception: ExceptionDetail;
+  facilities: Facility[];
+  approval: ApprovalRecord | null;
+  scope: FacilityScope;
+}) {
+  return (
+    <div className="space-y-6">
+      <Link
+        href={withFacility("/operations/exceptions", scope)}
+        className="inline-flex items-center gap-1.5 rounded text-sm font-medium text-muted-foreground outline-none hover:text-foreground focus-visible:ring-3 focus-visible:ring-ring/50"
+      >
+        <ArrowLeft className="size-4" aria-hidden /> Back to exceptions
+      </Link>
+
+      <div>
+        <div className="flex flex-wrap items-center gap-3">
+          <h1 className="font-mono text-2xl font-semibold tracking-tight">{exception.id}</h1>
+          <ExceptionSeverityBadge severity={exception.severity} />
+          <ExceptionStatusBadge status={exception.status} />
+        </div>
+        <p className="mt-1 text-sm text-muted-foreground">
+          {exception.type} · {exception.shipmentId}
+        </p>
+      </div>
+
+      <FacilityMismatchNotice scope={scope} recordFacilityId={exception.facilityId} facilities={facilities} />
+      <MockNotice>
+        <span className="font-medium">Illustrative data.</span> The investigation, evidence and AI analysis on this
+        page are simulated sample content, not live findings or real model output.
+      </MockNotice>
+
+      <div className="grid items-start gap-6 xl:grid-cols-3">
+        <div className="space-y-6 xl:col-span-2">
+          <ExceptionOverview exception={exception} facilities={facilities} />
+          <RelatedShipmentPanel exception={exception} />
+          <EvidencePanel exception={exception} />
+          <AiInvestigationPanel exception={exception} />
+        </div>
+        <div className="space-y-6">
+          <NextActionPanel exception={exception} approval={approval} scope={scope} />
+          <InvestigationTimeline exception={exception} />
+        </div>
+      </div>
+    </div>
   );
 }

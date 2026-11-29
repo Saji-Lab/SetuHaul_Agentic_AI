@@ -1,5 +1,5 @@
 import type { AgentTaskStatus } from "@/types/operations";
-import type { AgentTaskUpdatedEvent } from "../events";
+import type { AgentTaskCreatedEvent, AgentTaskUpdatedEvent } from "../events";
 import type { DomainState } from "../state";
 import { accept, reject, withEntity, type HandlerOutcome } from "./result";
 
@@ -12,6 +12,20 @@ const NEXT: Record<AgentTaskStatus, readonly AgentTaskStatus[]> = {
   cancelled: [],
 };
 const TERMINAL: readonly AgentTaskStatus[] = ["completed", "failed", "cancelled"];
+
+export function handleAgentTaskCreated(state: DomainState, event: AgentTaskCreatedEvent): HandlerOutcome {
+  const task = event.payload.task;
+  if (!task || task.id !== event.entityId) return reject("invalid-payload", "Task payload must carry the task whose ID is the event's entityId.");
+  if (state.agentTasks[task.id]) return reject("invalid-transition", `Agent task ${task.id} already exists.`);
+  if (task.status !== "queued") return reject("invalid-payload", "A new agent task must start as queued.");
+  if (!state.shipments[task.shipmentId]) return reject("unknown-entity", `Shipment ${task.shipmentId} does not exist.`);
+  if (task.exceptionId !== null) {
+    const ex = state.exceptions[task.exceptionId];
+    if (!ex) return reject("unknown-entity", `Exception ${task.exceptionId} does not exist.`);
+    if (ex.shipmentId !== task.shipmentId) return reject("invalid-payload", `Exception ${ex.id} belongs to ${ex.shipmentId}, not ${task.shipmentId}.`);
+  }
+  return accept({ ...state, agentTasks: withEntity(state.agentTasks, task.id, task) }, `Agent task ${task.id} created`);
+}
 
 export function handleAgentTaskUpdated(state: DomainState, event: AgentTaskUpdatedEvent): HandlerOutcome {
   const task = state.agentTasks[event.entityId];

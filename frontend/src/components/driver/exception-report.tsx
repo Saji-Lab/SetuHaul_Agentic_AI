@@ -219,7 +219,7 @@ export function ExceptionReport({ data, initialShipmentId }: { data: DriverBoots
         </div>
       </DriverCard>
 
-      <SimulatedNotice>Reports are simulated. They appear in this session&apos;s activity and are not sent to dispatch or Operations.</SimulatedNotice>
+      <SimulatedNotice>Reports are simulated. They appear in this session&apos;s activity and as a simulated exception in Operations. Nothing is sent to a real dispatcher.</SimulatedNotice>
       <button type="submit" className={`${bigPrimaryClass} w-full`}>Submit exception report</button>
     </form>
   );
@@ -240,13 +240,16 @@ function Confirmation({ record, onAnother }: { record: DriverExceptionRecord; on
               <Link href={`/driver/shipments/${record.shipmentId}`} className="font-mono font-semibold underline underline-offset-4">{record.shipmentId}</Link>
             </dd>
           </div>
+          {record.operationsExceptionId && (
+            <div><dt className="inline text-muted-foreground">Operations exception: </dt><dd className="inline font-mono font-semibold">{record.operationsExceptionId}</dd></div>
+          )}
           <div><dt className="inline text-muted-foreground">Type: </dt><dd className="inline">{EXCEPTION_CATEGORY_LABELS[record.category]}</dd></div>
           <div><dt className="inline text-muted-foreground">Location: </dt><dd className="inline">{record.location}</dd></div>
           {record.delayMinutes > 0 && (
             <div><dt className="inline text-muted-foreground">Delay: </dt><dd className="inline">{formatDuration(record.delayMinutes)}{record.revisedEta && `, revised ETA ${formatDateTime(record.revisedEta)}`}</dd></div>
           )}
         </dl>
-        <p className="mt-3 text-sm text-muted-foreground">It was added to the shipment activity history for this session.</p>
+        <p className="mt-3 text-sm text-muted-foreground">It was added to the shipment activity history and logged as a simulated exception in Operations for this session.</p>
       </DriverCard>
 
       <DriverCard title="Suggested next step">
